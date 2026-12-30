@@ -37,10 +37,16 @@ const stages = [
   ["pending","Ожидает публикации","Pending publication"],
   ["published","Опубликовано","Published"]
 ];
+function notePreview(item) {
+  const text = item?.note || "";
+  if (taskView.expanded.has(item.id) || text.length <= 384) return text;
+  return text.slice(0,384).replace(/[\uD800-\uDBFF]$/,"") + "…";
+}
+
 export function taskDetails(item, english, locked) {
   const ref = item.origin?.number;
   const note = taskView.notes && typeof item.note === "string" && item.note.trim()
-    ? `<button type="button" class="task-note" aria-expanded="${taskView.expanded.has(item.id)}">${escapeHtml(item.note)}</button>` : "";
+    ? `<button type="button" class="task-note" aria-expanded="${taskView.expanded.has(item.id)}">${escapeHtml(notePreview(item))}</button>` : "";
   const number = Number.isSafeInteger(ref) ? `<span class="task-number">#${ref}</span>` : "";
   const options = stages.map(([key,ru,en]) => `<option value="${key}"${key === item.publication ? " selected" : ""}>${english ? en : ru}</option>`).join("");
   const comments = Array.isArray(item.comments) ? item.comments.filter(c=>typeof c?.text === "string") : [];
@@ -57,7 +63,7 @@ function button(label, action) {
   return btn;
 }
 
-export function installTaskMode({ current, apiFetch, refresh, english, editStage }) {
+export function installTaskMode({ current, apiFetch, refresh, english, editStage, projects, readItem }) {
   const head = document.querySelector(".topbar h1");
   const access = createTaskAccess({ current, apiFetch });
   const tools = document.createElement("div");
@@ -80,6 +86,8 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
     }
     taskView.enabled = next;
     document.body.classList.toggle("task-mode",next);
+    if (next) void projects.show();
+    else projects.hide();
     if (next) document.getElementById("metaToggleBtn").before(tools);
     else tools.remove();
   }
@@ -126,7 +134,12 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
     form.onsubmit = async event => {
       event.preventDefault();
       if (!live() || submit.disabled) return;
-      if (exit) { box.close();enable(false);return; }
+      if (exit) {
+        box.close();
+        if (projects.active()) projects.change("",true);
+        else enable(false);
+        return;
+      }
       const sending = code.hidden;
       submit.disabled = true;
       error.textContent = "";
@@ -175,6 +188,7 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
         const expanded = taskView.expanded;
         if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
         event.target.setAttribute("aria-expanded",String(expanded.has(id)));
+        event.target.textContent = notePreview(readItem(id));
       }
       if (type === "change" && event.target.matches(".task-stage") &&
           current()?.id === owner?.id && stages.some(([value])=>value === event.target.value)) {

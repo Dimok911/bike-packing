@@ -1,5 +1,15 @@
 import { normalizeStockQuantity, setItemStockLocations } from "../state/item-stock.js";
 import { applyNoteFields } from "./rich-note-content.js";
+import { isTaskLayout } from "../state/task-layout.js";
+
+function saveItemNote(item, textarea, layoutId) {
+  const previous = item.note;
+  applyNoteFields(item,textarea);
+  if (!isTaskLayout(layoutId)) return;
+  // A textarea exposes LF even when a Trello description originally had CRLF.
+  const text = textarea.value;
+  item.note = typeof previous === "string" && previous.replace(/\r\n?/g,"\n") === text ? previous : text;
+}
 
 export const NEW_ITEM_PLACEMENT_PICKER_MODE = "item-new-placement";
 
@@ -178,7 +188,7 @@ export function saveItemDialogAction({
     if (readItemStockLocations && !refs.itemStockQuantity?.disabled) setItemStockLocations(item, readItemStockLocations());
     item.categories = selectedCategories;
     item.category = selectedCategories[0] || "";
-    applyNoteFields(item, refs.itemNote);
+    saveItemNote(item, refs.itemNote, layoutId);
     applyItemAvailabilityStatus(item, availabilityStatus);
     applyItemDialogPhotoDraft(item, changedAt);
     markRecordActivePublicCatalog(item, layoutId);
@@ -234,7 +244,7 @@ export function saveItemDialogAction({
       photos: itemDialogPhotoDraft?.photos ? [...itemDialogPhotoDraft.photos] : [],
       ...currentEditMeta(changedAt)
     };
-    applyNoteFields(state.items[id], refs.itemNote);
+    saveItemNote(state.items[id], refs.itemNote, layoutId);
     applyItemAvailabilityStatus(state.items[id], availabilityStatus);
     if (readItemStockLocations && !refs.itemStockQuantity?.disabled) setItemStockLocations(state.items[id], readItemStockLocations());
     markRecordActivePublicCatalog(state.items[id], layoutId);

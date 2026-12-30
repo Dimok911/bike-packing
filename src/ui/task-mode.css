@@ -28,6 +28,12 @@ body.task-mode #summary { grid-template-columns:repeat(3,minmax(0,1fr)); }
 }
 body.task-mode .tabs-row { flex-wrap:wrap; gap:8px; }
 .task-controls { margin-left:auto; display:flex; gap:6px; flex-wrap:wrap; }
+.task-project-picker { display:grid; gap:6px; min-width:0; }
+.task-project-picker select { width:100%; min-width:0; }
+body.task-mode .controls:has(.task-project-picker) :is(.layout-select-control,.layout-actions) { display:none !important; }
+@media (min-width:1100px) {
+  body.task-mode .controls:has(.task-project-picker) { grid-template-columns:minmax(180px,1fr) minmax(280px,2fr) minmax(155px,1fr); }
+}
 .task-controls button.ghost { font-size:.88rem; padding:6px 11px; min-height:34px; }
 .task-controls button[aria-pressed="true"] { background:var(--accent-soft); color:var(--accent-dark); border-color:var(--accent-border); }
 .task-details { display:grid; gap:8px; min-width:0; margin-top:6px; }

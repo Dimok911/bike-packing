@@ -1,4 +1,5 @@
 import { chromium } from "playwright";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
@@ -16,7 +17,7 @@ const token = "z".repeat(43);
 async function run(browser,work,mobile) {
   const page = await browser.newPage({ locale:mobile?"ru-RU":"en-US", serviceWorkers:"block",
     viewport: mobile ? {width:390,height:844} : {width:1440,height:940}, isMobile:mobile, hasTouch:mobile });
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(process.argv.includes("--projects") ? 20000 : 5000);
   const errors = [];
   page.on("pageerror",err=>{errors.push(err.message);console.log(err.message,err.stack?.slice(0,320));});
   const user = {id:"test-user",email:(work?"worker":"personal")+"@example.invalid"};
@@ -37,6 +38,36 @@ async function run(browser,work,mobile) {
     locations:[],categories:[],layouts:{[id]:layout},activeLayoutId:id};
   const record = {id:"demo-list",title:"Test",visibility:"private",payload};
   const live = process.argv.includes("--live");
+  const projects = process.argv.includes("--projects");
+  const projectId = "bp-task-" + "b".repeat(28);
+  const meta = {id:projectId,title:"VDOC",isDefault:false,sourceType:"user",role:"owner",visibility:"private",
+    ownerId:user.id,tags:["bike-packing:private-tasks-v1"]};
+  const invalid = {...meta,id:"bp-task-"+"a".repeat(28),ownerId:"another",title:"Other"};
+  const noteText = "Описание ".repeat(910) + "Конец длинной заметки";
+  let project, projectReads=0, projectPuts=0, revoked=false;
+  if (projects) {
+    const data = structuredClone(payload);
+    const board = data.layouts[id];
+    delete data.layouts[id];
+    data.activeLayoutId = data.taskBoardId = board.id = projectId;
+    board.name = meta.title;
+    data.layouts[projectId] = board;
+    const rows = [];
+    for(let i=0; i<284; i++) {
+      const key = i===0 ? "card" : i===1 ? "empty" : "fixture-"+i;
+      if (i>=2) {
+        const a = board.arrangement;
+        a.items[key]="todo"; a.itemQuantities[key]=1;
+        a.containers.todo.itemIds.push(key);
+        a.containers.todo.order.push({type:"item",id:key});
+      }
+      data.items[key]={id:key,name:"Project item "+i,quantity:1,weight:0,
+        origin:{number:i+1,archived:i>=197},publication:"unpublished",links:["https://example.invalid/"+i]};
+      rows.push([key,i ? "Текст ".repeat(387) : noteText,i<268 ? [{text:"Comment "+i}] : []]);
+    }
+    data.taskTextGzip = gzipSync(JSON.stringify(rows)).toString("base64");
+    project = {...meta,stateRevision:7,updatedAt:new Date().toISOString(),payload:data};
+  }
   let socket, loads = 0, subscriptions = 0, polls = 0;
   if (live) Object.assign(record,{stateRevision:1,updatedAt:new Date().toISOString()});
   await page.routeWebSocket(/.*/, ws => {
@@ -78,7 +109,25 @@ async function run(browser,work,mobile) {
         else { status=401;json={ok:false}; }
       }
       else if (path.endsWith("/bike-packing/authorization")) json = {ok:true,authorization:{version:1,role:"user",capabilities:[]}};
-      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:[record],liveEvents:live};
+      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:projects?[invalid,meta,record]:[record],liveEvents:live};
+      else if (projects && revoked && path.endsWith("/"+projectId)) {
+        assert.equal(req.method(),"GET");
+        status=403;
+        json={ok:false};
+      }
+      else if (projects && path.endsWith("/"+projectId)) {
+        if(req.method()==="PUT") {
+          const body=req.postDataJSON();
+          assert.equal(body.baseStateRevision,project.stateRevision);
+          assert.equal(body.forceOverwrite,false);
+          assert.deepEqual(body.affectedLayoutIds,[projectId]);
+          projectPuts++;
+          project={...project,stateRevision:project.stateRevision+1,payload:body.payload,updatedAt:new Date().toISOString()};
+        } else projectReads++;
+        json={ok:true,list:project};
+      }
+      else if (projects && path.endsWith("/"+projectId+"/freshness"))
+        json={ok:true,stateRevision:project.stateRevision,listId:projectId,updatedAt:project.updatedAt};
       else if (live && path.endsWith("/freshness")) {
         polls++;
         json={ok:true,liveEvents:true,listId:record.id,stateRevision:record.stateRevision,updatedAt:record.updatedAt};
@@ -117,6 +166,63 @@ async function run(browser,work,mobile) {
     if (mobile) await page.addInitScript(()=>localStorage.setItem("bike-packing-language-v1","ru"));
     await page.goto(base);
     await card.waitFor();
+    if (projects) {
+      assert.equal(projectReads,0);
+      if (!work) {
+        assert.equal(await page.locator("#taskProject").count(),0);
+        return;
+      }
+      await page.locator(".task-entry").waitFor();
+      await click3();
+      await submit.click();
+      await page.locator(".task-access input").fill(token);
+      await submit.click();
+      const picker=page.locator("#taskProject");
+      await picker.locator('option[value="'+projectId+'"]').waitFor({state:"attached"});
+      assert.equal(await picker.locator("option").count(),2);
+      await picker.selectOption(projectId);
+      const note=card.locator(".task-note");
+      await note.waitFor({timeout:15000});
+      assert.equal(await picker.inputValue(),projectId);
+      assert.ok((await note.textContent()).length < 400);
+      assert.equal(await page.locator('#packingView [data-item-id="fixture-283"]').count(),0);
+      await note.click();
+      assert.equal(await note.textContent(),noteText);
+      await note.click();
+      await card.locator(".item-title").click();
+      const draft=page.locator("#itemDialog[open] #itemNote");
+      assert.equal(await draft.inputValue(),noteText);
+      await draft.fill(noteText+" — исправлено");
+      await page.locator("#saveItemBtn").click();
+      for(let i=0; i<100 && !projectPuts; i++) await page.waitForTimeout(100);
+      assert.equal(projectPuts,1);
+      const rows=JSON.parse(gunzipSync(Buffer.from(project.payload.taskTextGzip,"base64")));
+      assert.equal(rows.length,284);
+      assert.equal(rows.flatMap(r=>r[2]).length,268);
+      assert.equal(rows.find(r=>r[0]==="card")[1],noteText+" — исправлено");
+      assert.equal(project.payload.items.card.origin.number,1);
+      assert.deepEqual(project.payload.items.card.links,["https://example.invalid/0"]);
+      await page.reload();
+      await note.waitFor({timeout:15000});
+      await note.click();
+      assert.equal(await note.textContent(),noteText+" — исправлено");
+      await note.click();
+      await picker.selectOption("");
+      await page.getByText("Проверить подключение MCP",{exact:true}).first().waitFor();
+      assert.equal(writes.length,0);
+      assert.equal(projectPuts,1);
+      assert.equal(mails,1);
+      revoked=true;
+      const before=loads;
+      await picker.selectOption(projectId);
+      for(let i=0;i<200 && loads<before+2;i++) await page.waitForTimeout(100);
+      assert.equal(loads,before+2);
+      await page.getByText("Проверить подключение MCP",{exact:true}).first().waitFor();
+      assert.equal(writes.length,0);
+      assert.equal(projectPuts,1);
+      console.log("VDOC fixture: 284 cards, 268 comments, edited long note, switch back, 403 without fallback writes");
+      return;
+    }
     if (live) {
       const until = async predicate => {
         for(let i=0;i<100 && !predicate();i++) await page.waitForTimeout(50);
