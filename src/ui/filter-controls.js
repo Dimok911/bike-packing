@@ -1,3 +1,4 @@
+import { isTaskLayout } from "../state/task-layout.js";
 import {
   DEMO_SHARED_LAYOUT_ID,
   GUEST_DEMO_COPY_FLAG
@@ -309,7 +310,7 @@ export function renderFilterControls({
   refs.unpackedOnlyBtn.hidden = !state.collectionMode;
   refs.unpackedOnlyBtn.textContent = state.showOnlyUnpacked ? t("collection.filterUnpacked") : t("collection.showUnpacked");
   refs.unpackedOnlyBtn.classList.toggle("active", state.showOnlyUnpacked);
-  refs.unpackAllBtn.hidden = !state.collectionMode || !Object.values(state.packedItems || {}).some(Boolean);
+  refs.unpackAllBtn.hidden = isTaskLayout(state.activeLayoutId) || !state.collectionMode || !Object.values(state.packedItems || {}).some(Boolean);
   return {
     selectedCategoryFilters: nextSelectedCategoryFilters
   };

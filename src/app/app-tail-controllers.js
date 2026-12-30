@@ -1,4 +1,6 @@
 import { getPhotoCacheScope } from "../sync/photos.js";
+import { taskDetails, taskView } from "../ui/task-mode.js";
+import { isTaskLayout, taskSearchRecord } from "../state/task-layout.js";
 import { syncLayoutPhotoUpload } from "../sync/layout-draft-photo-uploads.js";
 import { createLayoutPhotoSummary } from "../ui/layout-photo-summary.js";
 import { openPhotoLightbox } from "../ui/photo-gallery.js";
@@ -3070,6 +3072,16 @@ function renderSummary() {
   const view = getCurrentView();
   const isPackingView = view === "packing";
   const isFiltered = isSummaryFiltered(view);
+  if (taskView.enabled) {
+    const visible = getActiveLayoutItems().filter(matchesBaseFilters);
+    const done = visible.filter(item=>isItemPacked(item.id)).length;
+    renderSummaryContent([
+      metric(String(visible.length),localText("Tasks","Задачи")),
+      metric(String(visible.length - done),localText("Open","Осталось")),
+      metric(String(done),localText("Completed","Выполнено"))
+    ]);
+    return;
+  }
   if (view === "bags") {
     const containers = getSummaryRootContainers();
     const totalWeight = containers.reduce((sum, container) => sum + Number(container.weight || 0), 0);
@@ -3419,7 +3431,7 @@ function renderPacking() {
         text: t("packing.addRootText")
       })
     : "";
-  const preparationHtml = rootIds.length > 0 && !isPublicLayoutContext()
+  const preparationHtml = !taskView.enabled && rootIds.length > 0 && !isPublicLayoutContext()
     ? renderPreparationButtons(layoutPreparation(state, layout, dictionaryValueLabel), t)
     : "";
   const actionsHtml = addRootHtml || preparationHtml
@@ -3992,7 +4004,7 @@ function renderContainerContents(containerId) {
   return container.order.map((entry) => {
     if (entry.type === "item") {
       const item = state.items[entry.id];
-      if (!item || (!isFilterContextActive() && !matchesFilters(item))) return "";
+      if (!item || (taskView.enabled && taskView.onlyOpen && isItemPacked(item.id)) || (!isFilterContextActive() && !matchesFilters(item))) return "";
       if (isItemRemovedFromActiveLayout(item)) return "";
       return renderItemCard(item);
     }
@@ -4154,12 +4166,14 @@ function togglePacked(itemId) {
   state.packedItems = state.packedItems || {};
   if (state.packedItems[itemId]) delete state.packedItems[itemId];
   else state.packedItems[itemId] = true;
-  touchItem(itemId, changedAt);
+  if (isTaskLayout(state.activeLayoutId)) touchLayout(state.activeLayoutId, changedAt);
+  else touchItem(itemId, changedAt);
   saveState();
   render();
 }
 
 function unpackAllItems() {
+  if (isTaskLayout(state.activeLayoutId)) return;
   if (!Object.values(state.packedItems || {}).some(Boolean)) return;
   if (warnLockedLayoutMutation(state.activeLayoutId)) return;
   openConfirmDialog({
@@ -4181,8 +4195,8 @@ function unpackAllItems() {
 function renderItemCard(item) {
   item = itemWithLayoutQuantityForState(state, state.layouts?.[state.activeLayoutId], item);
   const packed = isItemPacked(item.id);
-  const packedVisible = isCollectionPackedVisible(state, packed);
-  const collection = Boolean(state.collectionMode);
+  const packedVisible = taskView.enabled ? packed : isCollectionPackedVisible(state, packed);
+  const collection = taskView.enabled || Boolean(state.collectionMode);
   const filterMatch = isFilterContextActive() && matchesFilters(item);
   const justAdded = runtime.recentlyAddedItemId === item.id && (!runtime.recentlyAddedLayoutId || runtime.recentlyAddedLayoutId === state.activeLayoutId);
   const isEditingTitle = runtime.editingItemTitleId === item.id;
@@ -4191,7 +4205,7 @@ function renderItemCard(item) {
     : `<strong class="item-title">${highlight(item.name)}${renderItemQuantityText(item)}</strong>`;
   const titleDragAttr = isEditingTitle ? "" : ` data-item-drag="${item.id}"`;
   return renderPackingItemCardHtml({
-    preparationHtml: preparationBadgesForItem(item),
+    preparationHtml: taskView.enabled ? taskDetails(item, isEnglishUi(), isLayoutLocked(state.layouts[state.activeLayoutId])) : preparationBadgesForItem(item),
     categoriesHtml: itemCategories(item).map((category) => `<span class="pill">${highlight(dictionaryValueLabel(category))}</span>`).join(""),
     collection,
     filterMatch,
@@ -9486,6 +9500,7 @@ function matchesBaseFilters(item) {
 }
 
 function matchesCollectionFilter(item) {
+  if (taskView.enabled) return !taskView.onlyOpen || !isItemPacked(item.id);
   return matchesCollectionFilterValue(item, {
     collectionMode: state.collectionMode,
     showOnlyUnpacked: state.showOnlyUnpacked,
@@ -9494,12 +9509,12 @@ function matchesCollectionFilter(item) {
 }
 
 function matchesItemFieldsFilter(item, { includeContainerPath = false, ignoreLocation = false, ignoreCategories = false } = {}) {
-  return matchesItemFieldsFilterValue(item, {
+  return matchesItemFieldsFilterValue(taskView.enabled && refs.searchInput.value.trim() ? taskSearchRecord(item) : item, {
     query: refs.searchInput.value,
     location: refs.locationFilter.value,
     categories: runtime.selectedCategoryFilters,
     includeContainerPath,
-    ignoreLocation,
+    ignoreLocation: ignoreLocation || taskView.enabled,
     ignoreCategories,
     itemCategories,
     containerPath

@@ -951,7 +951,7 @@ export function createPackingDragController({
         if (kind === "item") {
           const targetCard = target?.closest?.(".item-card");
           const targetItemId = targetCard?.dataset.itemId;
-          const canGroupWithTarget = targetCard &&
+          const canGroupWithTarget = targetCard && !targetCard.closest("body.task-mode") &&
             targetItemId &&
             targetItemId !== id &&
             !targetCard.classList.contains("dragging");
@@ -1377,7 +1377,7 @@ export function createPackingDragController({
 
         const targetCard = target.closest?.(".item-card");
         const targetItemId = targetCard?.dataset.itemId;
-        const canGroupWithTarget = targetCard &&
+        const canGroupWithTarget = targetCard && !targetCard.closest("body.task-mode") &&
           targetItemId &&
           targetItemId !== id &&
           !targetCard.classList.contains("dragging");

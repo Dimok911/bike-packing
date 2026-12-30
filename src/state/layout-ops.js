@@ -1,6 +1,7 @@
 import { createEmptyLayoutArrangement, uniqueLayoutIds } from "./layout-arrangement.js";
 import { normalizeLayoutArrangement } from "./layout-normalize.js";
 import { clonePlain } from "../utils/json.js";
+import { isTaskLayout } from "./task-layout.js";
 
 export function getItemContainerIdInLayout(targetState, layout, itemId) {
   const arrangement = layout?.arrangement;
@@ -148,7 +149,7 @@ export function addItemToLayoutArrangement(targetState, layout, itemId, containe
   if (!targetPlacement) return false;
   const arrangement = layout.arrangement;
   const previousQuantity = arrangement.itemQuantities?.[itemId] ?? targetState.items[itemId]?.quantity ?? 1;
-  removeItemFromLayoutArrangement(layout, itemId);
+  detachForMove(layout, itemId);
   arrangement.items = arrangement.items && typeof arrangement.items === "object" ? arrangement.items : {};
   arrangement.items[itemId] = containerId;
   arrangement.itemQuantities = arrangement.itemQuantities && typeof arrangement.itemQuantities === "object" ? arrangement.itemQuantities : {};
@@ -163,6 +164,12 @@ export function addItemToLayoutArrangement(targetState, layout, itemId, containe
     : Math.max(0, Math.min(targetIndex, targetPlacement.order.length));
   targetPlacement.order.splice(index, 0, { type: "item", id: itemId });
   return true;
+}
+
+function detachForMove(layout, itemId) {
+  const completed = isTaskLayout(layout.id) && layout.arrangement.packedItems?.[itemId] === true;
+  removeItemFromLayoutArrangement(layout, itemId);
+  if (completed) layout.arrangement.packedItems[itemId] = true;
 }
 
 export function moveItemInLayoutArrangement(targetState, layout, itemId, targetContainerId, targetIndex = null) {
@@ -573,8 +580,8 @@ export function createGroupFromItemsInState(targetState, layoutId, itemId, targe
   };
   markRecordActivePublicCatalog(targetState.containers[groupId]);
 
-  removeItemFromLayoutArrangement(layout, itemId);
-  removeItemFromLayoutArrangement(layout, targetItemId);
+  detachForMove(layout, itemId);
+  detachForMove(layout, targetItemId);
   layout.arrangement.containers[groupId] = {
     parentId: targetContainerId,
     itemIds: [targetItemId, itemId],
