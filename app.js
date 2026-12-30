@@ -58,6 +58,7 @@ import {
 import { I18N } from "./src/data/i18n.js";
 import { installTaskMode, taskView } from "./src/ui/task-mode.js";
 import { isTaskLayout } from "./src/state/task-layout.js";
+import { createListEvents } from "./src/sync/list-events.js";
 import "./src/ui/task-mode.css";
 import { demoSharedLayout } from "./src/data/demo-data.js";
 import { createAppTailControllers } from "./src/app/app-tail-controllers.js";
@@ -1266,6 +1267,8 @@ let appUnlocked = true;
 let initialRemoteLoadPending = false;
 let sharedLayoutCatalogDiagnostics = null;
 let remoteRefreshTimer = null;
+let listEvents = null;
+let listEventsAvailable = false;
 let remoteRefreshInFlight = false;
 let remoteStateLoadPromise = null;
 let personalListApiUnavailable = false;
@@ -6172,6 +6175,7 @@ function renderSyncUi(effectiveMessage = "") {
 }
 
 function updateSyncUi(message = "") {
+  listEvents?.update();
   updateHistoryMenu();
   stableSyncStatusMessageController ||= createStableSyncStatusMessageController({
     render: renderSyncUi
@@ -6201,6 +6205,11 @@ async function apiFetch(path, options = {}) {
   const connectivityToken = connectivityState.begin();
   try {
     const response = await apiFetchRequest(path, requestOptions, { isForcedOffline });
+    if ((!requestOptions.method || requestOptions.method === "GET") &&
+        /^\/bike-packing\/lists(?:\/[^/]+\/(?:state|freshness))?$/.test(path)) {
+      listEventsAvailable = response?.liveEvents === true;
+      listEvents?.update();
+    }
     connectivityState.observe(connectivityToken, true);
     connectionStatusController.reportSuccess();
     return response;
@@ -7131,10 +7140,11 @@ async function fetchRemoteListChangesRecord(listId, sinceRevision) {
   });
 }
 
-async function tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout = null } = {}) {
+async function tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout = null, stale = null } = {}) {
   const request = canRequestEntityChanges({ syncMeta, freshness, listId });
   if (!request.ok) return { applied: false, fallbackRequired: true, reason: request.reason };
   const data = await fetchRemoteListChangesRecord(listId, request.sinceRevision);
+  if (stale?.()) return { applied: false, reason: "context-changed" };
   if (photoUploadInFlight || syncMeta.dirty || hasPendingLocalPhotos(state)) return { applied: false, reason: "local-upload-pending" };
   const result = applyEntityChangesToState(serializeState({ forSync: true }), data);
   if (!result.applied || !result.state) return result;
@@ -8245,7 +8255,34 @@ async function loadRemoteState(options = {}) {
   }
 }
 
+function liveListTarget() {
+  if (!listEventsAvailable || !currentUser?.id || !currentPackingListId ||
+      !window.WebSocket || document.hidden || !navigator.onLine || isForcedOffline() ||
+      isOfflineRememberedSession() || isGuestSession() || isSharedListLinkRoute() ||
+      isPublicLayoutContext() || isPublicTemplateListId(currentPackingListId)) return null;
+  return { userId: currentUser.id, listId: currentPackingListId };
+}
+
+function boardEditInProgress() {
+  return Boolean(draggingItemId || draggingContainerId || editingItemTitleId || editingContainerId ||
+    document.querySelector("dialog[open]"));
+}
+
 function startRemoteStateWatcher() {
+  if (!listEvents) {
+    listEvents = createListEvents({
+      current: liveListTarget,
+      busy: () => initialRemoteLoadPending || remoteRefreshInFlight || remoteStateLoadPromise ||
+        syncInFlight || syncMeta.dirty || photoUploadInFlight || boardEditInProgress(),
+      refresh: () => checkRemoteStateFreshness({ preferredLayout: preferredCurrentLayoutRef() })
+    });
+    window.addEventListener("offline", listEvents.stop);
+    window.addEventListener("online", listEvents.update);
+    window.addEventListener("pagehide", listEvents.stop);
+    window.addEventListener("pageshow", listEvents.update);
+    document.addEventListener("visibilitychange", listEvents.update);
+  }
+  listEvents.update();
   if (remoteRefreshTimer) window.clearInterval(remoteRefreshTimer);
   remoteRefreshTimer = window.setInterval(() => {
     if (isSharedListLinkRoute()) return;
@@ -8257,11 +8294,16 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
   if (isForcedOffline()) return;
   if (isSharedListLinkRoute()) return;
   if (isPublicLayoutContext()) return;
-  if (!currentUser || remoteRefreshInFlight || photoUploadInFlight) return;
+  if (!currentUser || remoteRefreshInFlight || photoUploadInFlight || boardEditInProgress()) return;
   if (recoverUnsyncedLocalChanges("remote-freshness")) return;
   if (syncMeta.dirty) return;
   if (document.hidden) return;
   const previousServerUpdatedAt = syncMeta.serverUpdatedAt;
+  const previousUser = currentUser.id;
+  const previousList = currentPackingListId;
+  const stale = () => currentUser?.id !== previousUser || currentPackingListId !== previousList ||
+    isPublicLayoutContext() || isForcedOffline() || boardEditInProgress() || syncMeta.dirty ||
+    document.hidden || photoUploadInFlight;
   try {
     remoteRefreshInFlight = true;
     const listId = currentPackingListId || remoteRecordId(currentPackingListMeta) || syncMeta.listId;
@@ -8277,6 +8319,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
       updateSyncUi();
       return;
     }
+    if (stale()) return;
     if (!hasListFreshnessSignal(freshness)) {
       console.info("[bike-packing] Remote freshness check returned no revision/hash; skipped full state polling", {
         listId
@@ -8293,7 +8336,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
     const preferred = preferredLayout || preferredCurrentLayoutRef();
     let entityChangesApplied = false;
     try {
-      const changesResult = await tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout: preferred });
+      const changesResult = await tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout: preferred, stale });
       entityChangesApplied = Boolean(changesResult?.applied);
       if (!entityChangesApplied) {
         console.info("[bike-packing] Entity changes feed fell back to full state refresh", {
@@ -8308,7 +8351,9 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
         message: error?.message || String(error || "")
       });
     }
-    if (!entityChangesApplied && !photoUploadInFlight && !syncMeta.dirty && !hasPendingLocalPhotos(state)) await loadRemoteState({ preferredLayout: preferred });
+    if (!entityChangesApplied && !stale() && !hasPendingLocalPhotos(state)) {
+      await loadRemoteState({ preferredLayout: preferred, stale });
+    }
     const serverChanged = previousServerUpdatedAt &&
       syncMeta.serverUpdatedAt &&
       previousServerUpdatedAt !== syncMeta.serverUpdatedAt;
@@ -10969,6 +11014,7 @@ function switchView(view) {
 
 function render() {
   ensureGuestPublicScope();
+  listEvents?.update();
   if (taskController.update()) applyStaticTranslations();
   capturePackingScroll();
   document.body.classList.toggle("shared-layout-view", isSharedLayoutView());

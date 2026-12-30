@@ -36,6 +36,15 @@ async function run(browser,work,mobile) {
     containers:Object.fromEntries(roots.map((key,i)=>[key,{id:key,name:["К выполнению","В работе","Готово"][i],weight:0}])),
     locations:[],categories:[],layouts:{[id]:layout},activeLayoutId:id};
   const record = {id:"demo-list",title:"Test",visibility:"private",payload};
+  const live = process.argv.includes("--live");
+  let socket, loads = 0, subscriptions = 0, polls = 0;
+  if (live) Object.assign(record,{stateRevision:1,updatedAt:new Date().toISOString()});
+  await page.routeWebSocket(/.*/, ws => {
+    assert.ok(live);
+    assert.equal(ws.url(),"wss://api.vniipo-help.ru/letters-vniipo/api/bike-packing/lists/demo-list/events");
+    socket = ws;
+    subscriptions++;
+  });
   let sent, resume;
   const firstWrite = new Promise(resolve=>{sent=resolve;});
   const response = new Promise(resolve=>{resume=resolve;});
@@ -50,6 +59,7 @@ async function run(browser,work,mobile) {
   const writes = [];
   await page.route("**/*",async route=>{
     const req = route.request(), url = new URL(req.url()), path = url.pathname;
+    if (req.url()===base) loads++;
     if (req.url().startsWith(base)) {
       const file = path.slice("/bike-packing/".length) || "index.html";
       if (!Object.hasOwn(files,file)) return route.abort();
@@ -68,13 +78,18 @@ async function run(browser,work,mobile) {
         else { status=401;json={ok:false}; }
       }
       else if (path.endsWith("/bike-packing/authorization")) json = {ok:true,authorization:{version:1,role:"user",capabilities:[]}};
-      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:[record]};
+      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:[record],liveEvents:live};
+      else if (live && path.endsWith("/freshness")) {
+        polls++;
+        json={ok:true,liveEvents:true,listId:record.id,stateRevision:record.stateRevision,updatedAt:record.updatedAt};
+      }
+      else if (live && path.endsWith("/changes")) json={ok:true,fallbackRequired:true};
       else if (path.endsWith("/demo-list") || path.endsWith("/demo-list/state")) {
         if (req.method()!=="GET") {
           record.payload = req.postDataJSON().payload;
           await acceptWrite();
         }
-        json = {ok:true,record};
+        json = {ok:true,record,liveEvents:live};
       }
       else if (path.endsWith("/history")) json = {ok:true,history:[]};
       else if (path.endsWith("/items/sync") || path.endsWith("/layouts/sync")) {
@@ -102,6 +117,60 @@ async function run(browser,work,mobile) {
     if (mobile) await page.addInitScript(()=>localStorage.setItem("bike-packing-language-v1","ru"));
     await page.goto(base);
     await card.waitFor();
+    if (live) {
+      const until = async predicate => {
+        for(let i=0;i<100 && !predicate();i++) await page.waitForTimeout(50);
+        assert.ok(predicate());
+      };
+      await until(()=>socket && polls>0);
+      if (work) {
+        await page.locator(".task-entry").waitFor();
+        await click3();
+        await submit.click();
+        await page.locator(".task-access input").fill(token);
+        await submit.click();
+        await page.locator("body.task-mode").waitFor();
+      }
+      function changeServer(key) {
+        const a = layout.arrangement;
+        a.items[key]="todo"; a.itemQuantities[key]=1;
+        a.containers.todo.itemIds.push(key);
+        a.containers.todo.order.push({type:"item",id:key});
+        payload.items[key]={id:key,name:"New "+key,quantity:1,weight:0,note:"",publication:"pending"};
+        record.stateRevision++;
+        record.updatedAt=new Date().toISOString();
+      }
+      const start = Date.now();
+      changeServer("remote");
+      for(let n=0;n<6;n++) socket.send("changed");
+      await page.locator('#packingView [data-item-id="remote"]').waitFor({state:"attached"});
+      const elapsed=Date.now()-start;
+      assert.ok(elapsed<3000);
+      assert.equal(subscriptions,1);
+      await card.locator(".item-title").click();
+      const draft = page.locator("#itemDialog[open] #itemNote");
+      await draft.fill("Unsaved draft");
+      const beforeEdit = polls;
+      changeServer("deferred");
+      socket.send("changed");
+      await page.waitForTimeout(750);
+      assert.equal(await draft.inputValue(),"Unsaved draft");
+      assert.equal(polls,beforeEdit);
+      const deferred = page.locator('#packingView [data-item-id="deferred"]');
+      assert.equal(await deferred.count(),0);
+      await page.keyboard.press("Escape");
+      await page.locator("#confirmDialog[open] #confirmCancelBtn").click();
+      await deferred.waitFor({state:"attached"});
+      await socket.close();
+      changeServer("missed");
+      await page.locator('#packingView [data-item-id="missed"]').waitFor({state:"attached"});
+      assert.equal(subscriptions,2);
+      assert.equal(loads,1);
+      assert.equal(writes.length,0);
+      assert.equal(await page.locator("body.task-mode").count(),Number(work));
+      console.log(work?"Tasks":"Packing",elapsed,"ms, caught up after reconnect, no reload");
+      return;
+    }
     if (!work) {
       await click3();
       assert.equal(await page.locator(".task-entry,.task-access,.task-details").count(),0);
