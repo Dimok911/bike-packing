@@ -56,6 +56,9 @@ import {
   SEARCH_RENDER_DEBOUNCE_MS
 } from "./src/config/constants.js";
 import { I18N } from "./src/data/i18n.js";
+import { installTaskMode, taskView } from "./src/ui/task-mode.js";
+import { isTaskLayout } from "./src/state/task-layout.js";
+import "./src/ui/task-mode.css";
 import { demoSharedLayout } from "./src/data/demo-data.js";
 import { createAppTailControllers } from "./src/app/app-tail-controllers.js";
 import {
@@ -2019,6 +2022,25 @@ adminReportsDialogController = createAdminReportsDialogController({
   apiErrorMessage
 });
 
+const taskController = installTaskMode({
+  current: () => currentUser?.id && currentUser.email && canUsePrivateState() &&
+    isTaskLayout(state.activeLayoutId) && isPrivateUserLayoutId(state.activeLayoutId) &&
+    !isPublicLayoutContext() && !isSharedListLinkRoute() && !isForcedOffline() ? currentUser : null,
+  apiFetch,
+  english: isEnglishUi,
+  refresh(translate) {
+    if (translate) applyStaticTranslations();
+    renderPreservingPackingScroll();
+  },
+  editStage(id, publication) {
+    const layout = state.layouts?.[state.activeLayoutId];
+    if (!taskView.enabled || !layout?.arrangement?.items?.[id] || !state.items[id] || isLayoutLocked(layout)) return;
+    state.items[id].publication = publication;
+    touchItem(id);
+    saveState();
+    renderPreservingPackingScroll();
+  }
+});
 init();
 
 function scopedLocalStorageKey(key, scope = localStorageScopeKey) {
@@ -2313,7 +2335,7 @@ function persistStateSnapshot(snapshot = state) {
 function t(key, values = {}) {
   const dictionary = I18N[uiLanguage] || I18N[DEFAULT_LANGUAGE] || {};
   const fallback = I18N[DEFAULT_LANGUAGE]?.[key] || key;
-  return String(dictionary[key] || fallback).replace(/\{(\w+)\}/g, (_, name) => values[name] ?? "");
+  return String(taskView.label(key, uiLanguage) || dictionary[key] || fallback).replace(/\{(\w+)\}/g, (_, name) => values[name] ?? "");
 }
 
 function isEnglishUi() {
@@ -3960,6 +3982,7 @@ function shouldShowItemLabels() {
 }
 
 function shouldShowItemPhotos() {
+  if (taskView.enabled) return taskView.photos;
   return shouldShowItemPhotosForMode(itemDisplayMode());
 }
 
@@ -10946,6 +10969,7 @@ function switchView(view) {
 
 function render() {
   ensureGuestPublicScope();
+  if (taskController.update()) applyStaticTranslations();
   capturePackingScroll();
   document.body.classList.toggle("shared-layout-view", isSharedLayoutView());
   renderFilters();
@@ -11075,6 +11099,7 @@ function restoreSearchBlurViewportLock(lock) {
 }
 
 function renderContainerWeightText(weight) {
+  if (taskView.enabled) return "";
   return shouldShowItemLabels() ? `<span class="container-weight">${formatWeight(weight)}</span>` : "";
 }
 

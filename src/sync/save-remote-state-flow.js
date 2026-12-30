@@ -3,6 +3,7 @@ import {
   expectedEntitySyncConfirmationFailures
 } from "./entity-sync-confirmation.js";
 import { isLegacyPersonalSyncWriteBlockedError } from "./legacy-personal-sync.js";
+import { isTaskLayout } from "../state/task-layout.js";
 
 export async function saveRemoteStateFlow({ runtime, dependencies }, {
   notify = false,
@@ -91,9 +92,27 @@ export async function saveRemoteStateFlow({ runtime, dependencies }, {
     }
     updateSyncUi(localText("Saving to the server...", "Сохраняю на сервер..."));
     const baseBeforeSave = loadBaseState();
+    // A checkmark or move can follow a stage change while its request is in
+    // flight. The queued sync must compare against the earlier board snapshot.
+    const taskSave = isTaskLayout(runtime.state?.activeLayoutId)
+      ? { userId: runtime.currentUser.id, meta: runtime.syncMeta, updated: runtime.syncMeta.localUpdatedAt,
+          snapshot: serializeState({ forSync: true }) }
+      : null;
+    const changedAccount = () => taskSave &&
+      (runtime.currentUser?.id !== taskSave.userId || runtime.syncMeta !== taskSave.meta);
+    const retainLaterEdit = () => {
+      if (!taskSave || taskSave.updated === runtime.syncMeta.localUpdatedAt) return false;
+      runtime.syncMeta.dirty = true;
+      runtime.syncMeta.lastSyncedLocalUpdatedAt = taskSave.updated;
+      saveBaseState(taskSave.snapshot);
+      saveSyncMeta();
+      updateSyncUi();
+      return true;
+    };
     const entitySync = forceOverwrite
       ? { attempted: false, skipped: true, unavailable: false, integrityMeta: null, upserted: [], deleted: [] }
       : await syncChangedBikePackingEntities({ baseState: baseBeforeSave, forceOverwrite });
+    if (changedAccount()) return;
     const confirmationFailures = forceOverwrite
       ? []
       : [
@@ -113,6 +132,7 @@ export async function saveRemoteStateFlow({ runtime, dependencies }, {
       runtime.syncMeta.lastSyncedLocalUpdatedAt = runtime.syncMeta.localUpdatedAt;
       rememberRemoteIntegrityMeta(entitySync.integrityMeta);
       rememberCurrentSyncAccount();
+      if (retainLaterEdit()) return;
       saveBaseState(serializeState({ forSync: true }));
       saveSyncMeta();
       acknowledgeLocalUndo?.();
@@ -138,13 +158,19 @@ export async function saveRemoteStateFlow({ runtime, dependencies }, {
     }
     // Full payload writer is allowed for force overwrite, conflict/recovery
     // merge results, and entity-sync-uncovered legacy diffs through the list API.
+    if (taskSave && taskSave.updated !== runtime.syncMeta.localUpdatedAt) {
+      taskSave.updated = runtime.syncMeta.localUpdatedAt;
+      taskSave.snapshot = serializeState({ forSync: true });
+    }
     const data = await saveRemoteStateRecord({ forceOverwrite });
+    if (changedAccount()) return;
     runtime.syncMeta.dirty = false;
     runtime.syncMeta.serverUpdatedAt = remoteUpdatedAt(data.record || data.list || data) || new Date().toISOString();
     runtime.syncMeta.localUpdatedAt = runtime.syncMeta.localUpdatedAt || runtime.syncMeta.serverUpdatedAt;
     runtime.syncMeta.lastSyncedLocalUpdatedAt = runtime.syncMeta.localUpdatedAt;
     rememberRemoteIntegrityMeta(data.record || data.list || data, data);
     rememberCurrentSyncAccount();
+    if (retainLaterEdit()) return;
     saveBaseState(serializeState({ forSync: true }));
     saveSyncMeta();
     acknowledgeLocalUndo?.();

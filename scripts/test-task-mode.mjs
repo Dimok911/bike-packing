@@ -1,0 +1,188 @@
+import { chromium } from "playwright";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import { TASK_LAYOUT_ID } from "../src/state/task-layout.js";
+
+// Test the built release with no network. Replace only the UI account selector
+// in the work fixture, never in the published files or the negative test.
+const base = "https://vniipo-help.ru/bike-packing/";
+const hash = text => createHash("sha256").update(text).digest("hex");
+const selector = readFileSync("src/auth/task-access.js","utf8").match(/const workSelector = "([a-f0-9]{64})"/)[1];
+const files = Object.fromEntries(["app.js","styles.css","index.html"].map(name =>
+  [name,readFileSync("www/vniipo-help.ru/bike-packing/"+name,"utf8")]));
+assert.ok(files["app.js"].includes(selector));
+const token = "z".repeat(43);
+async function run(browser,work,mobile) {
+  const page = await browser.newPage({ locale:mobile?"ru-RU":"en-US", serviceWorkers:"block",
+    viewport: mobile ? {width:390,height:844} : {width:1440,height:940}, isMobile:mobile, hasTouch:mobile });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror",err=>{errors.push(err.message);console.log(err.message,err.stack?.slice(0,320));});
+  const user = {id:"test-user",email:(work?"worker":"personal")+"@example.invalid"};
+  const auth = {ok:true,user,session:{id:"test-session",expiresAt:"2099-01-01T00:00:00Z"}};
+  const id = TASK_LAYOUT_ID;
+  const roots = ["todo","doing","done"];
+  const layout = {id,name:"Demo-packing",rootContainerIds:roots,arrangement:{
+    rootContainerIds:roots,items:{card:"doing",empty:"todo"},itemQuantities:{card:1,empty:1},packedItems:{},
+    itemQuantityMigrationVersion:3,containers:Object.fromEntries(roots.map((key,i)=>{
+      const itemIds = [["empty"],["card"],[]][i];
+      return [key,{parentId:"",childIds:[],itemIds,order:itemIds.map(id=>({type:"item",id}))}];
+    }))
+  }};
+  const payload = {items:{card:{id:"card",name:"Проверить подключение MCP",quantity:1,weight:0,
+    note:"Первая строка\nВторая строка\nТретья строка\nЧетвёртая строка",publication:"unpublished",
+    comments:[{text:"Feedback"}],origin:{number:125}},empty:{id:"empty",name:"Другой пример",quantity:1,weight:0}},
+    containers:Object.fromEntries(roots.map((key,i)=>[key,{id:key,name:["К выполнению","В работе","Готово"][i],weight:0}])),
+    locations:[],categories:[],layouts:{[id]:layout},activeLayoutId:id};
+  const record = {id:"demo-list",title:"Test",visibility:"private",payload};
+  let sent, resume;
+  const firstWrite = new Promise(resolve=>{sent=resolve;});
+  const response = new Promise(resolve=>{resume=resolve;});
+  async function acceptWrite() {
+    writes.push(structuredClone(record));
+    if (writes.length===1) {
+      sent();
+      await response;
+    }
+  }
+  let mails = 0, verifies = 0;
+  const writes = [];
+  await page.route("**/*",async route=>{
+    const req = route.request(), url = new URL(req.url()), path = url.pathname;
+    if (req.url().startsWith(base)) {
+      const file = path.slice("/bike-packing/".length) || "index.html";
+      if (!Object.hasOwn(files,file)) return route.abort();
+      const body = work && file==="app.js" ? files[file].replace(selector,hash("bike:task-ui:v1:"+hash(user.email))) : files[file];
+      return route.fulfill({body,contentType:({"app.js":"text/javascript","styles.css":"text/css","index.html":"text/html"})[file]+"; charset=utf-8"});
+    }
+    if (path.startsWith("/shared-ui/")) return route.fulfill({body:"",contentType:"text/javascript"});
+    let json = {ok:true}, status = 200;
+    if (req.method()!=="OPTIONS") {
+      if (path.endsWith("/readyz")) json = {ok:true,service:"vniipo-auth",database:"ready"};
+      else if (path.endsWith("/auth/me")) json = auth;
+      else if (path.endsWith("/auth/request-magic-link")) { mails++; assert.equal(req.postDataJSON().email,user.email); }
+      else if (path.endsWith("/auth/verify-magic-link")) {
+        verifies++;
+        if (req.postDataJSON().token===token) json=auth;
+        else { status=401;json={ok:false}; }
+      }
+      else if (path.endsWith("/bike-packing/authorization")) json = {ok:true,authorization:{version:1,role:"user",capabilities:[]}};
+      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:[record]};
+      else if (path.endsWith("/demo-list") || path.endsWith("/demo-list/state")) {
+        if (req.method()!=="GET") {
+          record.payload = req.postDataJSON().payload;
+          await acceptWrite();
+        }
+        json = {ok:true,record};
+      }
+      else if (path.endsWith("/history")) json = {ok:true,history:[]};
+      else if (path.endsWith("/items/sync") || path.endsWith("/layouts/sync")) {
+        // Test entity confirmation and the legacy fallback separately.
+        const kind = path.endsWith("/items/sync")?"items":"layouts";
+        const rows = req.postDataJSON()[kind];
+        if (!mobile) {
+          for (const row of rows) record.payload[kind][row.id] = row.payload;
+          await acceptWrite();
+          json = {ok:true,upserted:rows.map(row=>row.id)};
+        }
+      }
+    }
+    return route.fulfill({status,json,headers:{"access-control-allow-origin":new URL(base).origin,
+      "access-control-allow-credentials":"true","access-control-allow-headers":"*","access-control-allow-methods":"GET,POST,PUT,OPTIONS,PATCH"}});
+  });
+  const click3 = async () => {
+    const title = page.locator(".topbar h1");
+    if (mobile) { for(let i=0;i<3;i++) await title.tap(); }
+    else await title.click({clickCount:3});
+  };
+  const submit = page.locator(".task-access button[type=submit]");
+  const card = page.locator('#packingView [data-item-id="card"]');
+  try {
+    if (mobile) await page.addInitScript(()=>localStorage.setItem("bike-packing-language-v1","ru"));
+    await page.goto(base);
+    await card.waitFor();
+    if (!work) {
+      await click3();
+      assert.equal(await page.locator(".task-entry,.task-access,.task-details").count(),0);
+      assert.equal(mails,0);
+      return;
+    }
+    await page.locator(".task-entry").waitFor();
+    await click3();
+    await submit.waitFor();
+    assert.equal(mails,0);
+    await page.keyboard.press("Escape");
+    await submit.waitFor({state:"detached"});
+    await click3();
+    await submit.click();
+    await page.locator(".task-access input").fill("x".repeat(43));
+    await submit.click();
+    await page.locator('.task-access [role="alert"]').waitFor();
+    assert.equal(await page.locator("body.task-mode").count(),0);
+    await page.locator(".task-access input").fill(token);
+    await submit.click();
+    await page.locator("body.task-mode").waitFor();
+    assert.equal(mails,1);
+    assert.equal(verifies,2);
+    assert.match(await page.locator(".topbar h1").innerText(),/Tasks|Задачи/);
+    assert.equal(await page.locator("#unpackAllBtn").isVisible(),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    const note = card.locator(".task-note");
+    assert.equal(await page.locator("#packingView .task-note").count(),1);
+    assert.ok(await note.evaluate(el=>el.scrollHeight>el.clientHeight));
+    await note.click();
+    assert.equal(await note.getAttribute("aria-expanded"),"true");
+    for (const field of ["photos","notes","notes","photos"]) {
+      await page.locator('[data-task-toggle="'+field+'"]').click();
+      if (field==="photos") assert.ok(await note.isVisible());
+    }
+    await page.locator("#searchInput").fill("Feedback");
+    await page.locator('#packingView [data-item-id="empty"]').waitFor({state:"hidden"});
+    await card.waitFor();
+    await page.locator("#searchInput").fill("");
+    await page.locator('#packingView [data-item-id="empty"]').waitFor();
+    await card.locator(".task-stage").selectOption("pending");
+    await Promise.race([firstWrite,page.waitForTimeout(5000)]);
+    assert.ok(writes.length);
+    await card.locator("[data-toggle-packed]").click();
+    await card.locator(".pack-toggle.packed").waitFor();
+    await page.locator('[data-task-toggle="onlyOpen"]').click();
+    await card.waitFor({state:"hidden"});
+    await page.locator('[data-task-toggle="onlyOpen"]').click();
+    await card.waitFor();
+    if (!mobile) {
+      const target = page.locator('#packingView .dropzone[data-container-id="todo"]');
+      await card.locator("[data-item-drag]").dragTo(target);
+      await target.locator('[data-item-id="card"] .pack-toggle.packed').waitFor();
+    }
+    resume();
+    const deadline = Date.now()+10000;
+    while (Date.now()<deadline) {
+      const current = writes.at(-1)?.payload?.layouts?.[id]?.arrangement;
+      if (current?.packedItems?.card && current?.items?.card===(mobile?"doing":"todo")) break;
+      await page.waitForTimeout(100);
+    }
+    const saved = writes.at(-1)?.payload;
+    assert.equal(saved?.layouts?.[id]?.arrangement?.items?.card,mobile?"doing":"todo");
+    assert.equal(saved.layouts[id].arrangement.packedItems.card,true);
+    assert.equal(saved.items.card.publication,"pending");
+    await page.reload();
+    await page.locator("body.task-mode").waitFor();
+    await card.locator(".pack-toggle.packed").waitFor();
+    assert.equal(await card.locator(".task-stage").inputValue(),"pending");
+    await click3();
+    await submit.click();
+    await page.locator("body.task-mode").waitFor({state:"detached"});
+    assert.equal(mails,1);
+  } catch(e) {
+    console.log((await page.locator("body").innerText()).slice(0,520));
+    throw e;
+  } finally {resume();await page.close();assert.deepEqual(errors,[]);}
+}
+for(const channel of ["chrome","msedge"]) {
+  const browser = await chromium.launch({channel,headless:true});
+  try { for(const work of [false,true]) await run(browser,work,channel==="msedge"); }
+  finally {await browser.close();}
+  console.log(channel,"ok");
+}
