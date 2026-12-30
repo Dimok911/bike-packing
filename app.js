@@ -58,6 +58,10 @@ import {
 import { I18N } from "./src/data/i18n.js";
 import { installTaskMode, taskView } from "./src/ui/task-mode.js";
 import { isTaskLayout } from "./src/state/task-layout.js";
+import { createListEvents } from "./src/sync/list-events.js";
+import { projectPicker, selectedProject, leaveMissingProject } from "./src/ui/task-projects.js";
+import { isOwnedProject, isProjectId, decodeProject, encodeProject, checkArchive } from "./src/sync/task-project.js";
+import { matchesTaskAccount } from "./src/auth/task-access.js";
 import "./src/ui/task-mode.css";
 import { demoSharedLayout } from "./src/data/demo-data.js";
 import { createAppTailControllers } from "./src/app/app-tail-controllers.js";
@@ -1266,6 +1270,8 @@ let appUnlocked = true;
 let initialRemoteLoadPending = false;
 let sharedLayoutCatalogDiagnostics = null;
 let remoteRefreshTimer = null;
+let listEvents = null;
+let listEventsAvailable = false;
 let remoteRefreshInFlight = false;
 let remoteStateLoadPromise = null;
 let personalListApiUnavailable = false;
@@ -2022,7 +2028,18 @@ adminReportsDialogController = createAdminReportsDialogController({
   apiErrorMessage
 });
 
+function activeProject() {
+  const id = localStorageScopeKey.split("::project:")[1];
+  return isProjectId(id) ? id : "";
+}
+
 const taskController = installTaskMode({
+  projects: projectPicker({
+    current: () => currentUser, active: activeProject, english: isEnglishUi, apiFetch,
+    canLeave: () => !syncMeta.dirty && !syncInFlight && !photoUploadInFlight &&
+      !remoteStateLoadPromise && !boardEditInProgress() && !hasPendingLocalPhotos(state),
+    message: text => showToast(text,"warning")
+  }),
   current: () => currentUser?.id && currentUser.email && canUsePrivateState() &&
     isTaskLayout(state.activeLayoutId) && isPrivateUserLayoutId(state.activeLayoutId) &&
     !isPublicLayoutContext() && !isSharedListLinkRoute() && !isForcedOffline() ? currentUser : null,
@@ -2032,6 +2049,7 @@ const taskController = installTaskMode({
     if (translate) applyStaticTranslations();
     renderPreservingPackingScroll();
   },
+  readItem: id => state.items[id],
   editStage(id, publication) {
     const layout = state.layouts?.[state.activeLayoutId];
     if (!taskView.enabled || !layout?.arrangement?.items?.[id] || !state.items[id] || isLayoutLocked(layout)) return;
@@ -2272,7 +2290,10 @@ function activateLocalStorageScope(scopeKey) {
 }
 
 function activateLocalStorageScopeForCurrentUser() {
-  return activateLocalStorageScope(currentUser ? userStorageScopeKey(currentUser) : GUEST_STORAGE_SCOPE);
+  if (!currentUser) return activateLocalStorageScope(GUEST_STORAGE_SCOPE);
+  const scope = userStorageScopeKey(currentUser);
+  const id = !isSharedListLinkRoute() && selectedProject(currentUser);
+  return activateLocalStorageScope(id ? scope + "::project:" + id : scope);
 }
 
 function clearLocalStorageScope(scopeKey, keys = []) {
@@ -3999,13 +4020,20 @@ function updateLayoutLoadStatusUi() {
 }
 
 function loadActivePackingListId() {
-  return loadStoredActivePackingListId({
+  if (activeProject()) return activeProject();
+  const saved = loadStoredActivePackingListId({
     storageKey: ACTIVE_LIST_ID_KEY,
     scopedKey: scopedLocalStorageKey
   });
+  return isProjectId(saved) ? "" : saved;
 }
 
 function saveActivePackingListId(listId) {
+  if (activeProject() || isProjectId(listId)) {
+    if (listId !== activeProject()) throw Error("Список проекта изменился");
+    currentPackingListId = listId;
+    return;
+  }
   currentPackingListId = saveStoredActivePackingListId(listId, {
     storageKey: ACTIVE_LIST_ID_KEY,
     scopedKey: scopedLocalStorageKey
@@ -5184,6 +5212,7 @@ async function syncChangedEntityType(type, {
   forceOverwrite = false,
   listId = ""
 } = {}) {
+  if (activeProject() || isProjectId(listId)) return { type, attempted:false, skipped:true };
   const config = ENTITY_SYNC_CONFIG[type];
   if (!config) return { type, attempted: false, skipped: true, safeForLegacyCompare: true };
   if (isReadOnlyBikePackingContext(null, {
@@ -5281,6 +5310,8 @@ function markEntitySyncTypeUnavailable(type) {
 }
 
 async function syncChangedBikePackingEntities({ baseState = null, forceOverwrite = false } = {}) {
+  // A project's text block and item membership must advance in one revision.
+  if (activeProject()) return {attempted:false, skipped:true, upserted:[], deleted:[]};
   let listId = currentPackingListId || "";
   const item = await syncChangedEntityType("item", { baseState, forceOverwrite, listId });
   rememberEntitySyncResultMeta(item, { rememberRemoteIntegrityMeta, syncMeta });
@@ -5963,7 +5994,8 @@ function syncMetaBelongsToCurrentUser(meta = syncMeta) {
   const currentKey = currentUserSyncKey();
   if (!currentKey) return true;
   const metaKey = syncMetaAccountKey(meta);
-  if (!metaKey && localStorageScopeKey === userStorageScopeKey(currentUser)) return true;
+  if (!metaKey && localStorageScopeKey === userStorageScopeKey(currentUser) +
+    (activeProject() ? "::project:" + activeProject() : "")) return true;
   if (!metaKey) return false;
   return metaKey === currentKey;
 }
@@ -6172,6 +6204,7 @@ function renderSyncUi(effectiveMessage = "") {
 }
 
 function updateSyncUi(message = "") {
+  listEvents?.update();
   updateHistoryMenu();
   stableSyncStatusMessageController ||= createStableSyncStatusMessageController({
     render: renderSyncUi
@@ -6201,6 +6234,11 @@ async function apiFetch(path, options = {}) {
   const connectivityToken = connectivityState.begin();
   try {
     const response = await apiFetchRequest(path, requestOptions, { isForcedOffline });
+    if ((!requestOptions.method || requestOptions.method === "GET") &&
+        /^\/bike-packing\/lists(?:\/[^/]+\/(?:state|freshness))?$/.test(path)) {
+      listEventsAvailable = response?.liveEvents === true;
+      listEvents?.update();
+    }
     connectivityState.observe(connectivityToken, true);
     connectionStatusController.reportSuccess();
     return response;
@@ -6544,11 +6582,8 @@ async function deleteRemotePhotoIfPossible(entityId, photo, entityType = "item")
 }
 
 function normalizePackingListsResponse(data) {
-  if (Array.isArray(data)) return data;
-  if (Array.isArray(data?.lists)) return data.lists;
-  if (Array.isArray(data?.items)) return data.items;
-  if (Array.isArray(data?.records)) return data.records;
-  return [];
+  const records = [data,data?.lists,data?.items,data?.records].find(Array.isArray) || [];
+  return records.filter(row => !isProjectId(row?.id));
 }
 
 function chooseDefaultPackingList(lists) {
@@ -6562,6 +6597,10 @@ function chooseDefaultPackingList(lists) {
 }
 
 async function ensureCurrentPackingListId() {
+  if (activeProject()) {
+    if (currentPackingListId !== activeProject() || state.activeLayoutId !== activeProject()) throw Error("Проверьте выбранный проект");
+    return currentPackingListId;
+  }
   return ensurePersonalListId({
     chooseDefaultList: chooseDefaultPackingList,
     clearCurrentListId: () => saveActivePackingListId(""),
@@ -6621,7 +6660,7 @@ async function checkAuthAndLoad(options = {}) {
       loadGuestPublishedDemoOnStartup,
       loadRemoteState,
       rememberAuthenticatedUser,
-      renderCachedPrivateStateDuringRemoteLoad,
+      renderCachedPrivateStateDuringRemoteLoad: options => activeProject() ? false : renderCachedPrivateStateDuringRemoteLoad(options),
       renderInitialLocalFallbackIfNeeded,
       restoreSavedLayoutChoice,
       setActivePrivateScope,
@@ -7131,10 +7170,12 @@ async function fetchRemoteListChangesRecord(listId, sinceRevision) {
   });
 }
 
-async function tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout = null } = {}) {
+async function tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout = null, stale = null } = {}) {
+  if (isProjectId(listId)) return {applied:false, fallbackRequired:true, reason:"project-snapshot"};
   const request = canRequestEntityChanges({ syncMeta, freshness, listId });
   if (!request.ok) return { applied: false, fallbackRequired: true, reason: request.reason };
   const data = await fetchRemoteListChangesRecord(listId, request.sinceRevision);
+  if (stale?.()) return { applied: false, reason: "context-changed" };
   if (photoUploadInFlight || syncMeta.dirty || hasPendingLocalPhotos(state)) return { applied: false, reason: "local-upload-pending" };
   const result = applyEntityChangesToState(serializeState({ forSync: true }), data);
   if (!result.applied || !result.state) return result;
@@ -7383,6 +7424,14 @@ async function copySharedListLink(link) {
 }
 
 async function fetchRemoteListStateSnapshot(listId) {
+  if (isProjectId(listId) || activeProject()) {
+    const user = currentUser;
+    if (listId !== activeProject() || !await matchesTaskAccount(user)) throw Error("Нет доступа к проекту");
+    const data = await apiFetch("/bike-packing/lists/" + listId, {timeoutMs:LIST_API_TIMEOUT_MS});
+    const record = await decodeProject(data.list,listId,user.id);
+    if (currentUser?.id !== user.id || activeProject() !== listId) throw Error("Проект изменился");
+    return normalizeRemoteListRecord({...data,list:record});
+  }
   let stateRecord = null;
   try {
     setLayoutLoadProgress({ loaded: 0, total: null, prefix: localText("Loading layout data", "Получаю данные укладок") });
@@ -7432,6 +7481,21 @@ function shouldBlockLegacyPersonalSyncWrite(error) {
 }
 
 async function fetchRemoteListStateRecord() {
+  if (activeProject()) {
+    const id = activeProject();
+    try {
+      const record = await fetchRemoteListStateSnapshot(id);
+      return rememberCurrentPackingListRecord(record);
+    } catch (error) {
+      if (id === activeProject() && (error.status === 403 || error.status === 404) &&
+          !syncMeta.dirty && !hasPendingLocalPhotos(state)) {
+        // A missing private project must never reuse the ordinary list writer.
+        // Leave the cache scoped to this project, and return via a fresh boot.
+        leaveMissingProject(currentUser,id);
+      }
+      throw error;
+    }
+  }
   if (personalListApiUnavailable) throw createSkippedPersonalListApiError();
   if (isPublicTemplateListId(currentPackingListId)) saveActivePackingListId("");
   let savedRecord = null;
@@ -7504,6 +7568,31 @@ async function saveRemoteListStateRecord({ forceOverwrite = false } = {}) {
     await fetchRemoteListDetailRecord(listId).catch(() => null);
   }
   if (isReadOnlyBikePackingContext()) throw createReadOnlyBikePackingError();
+  if (activeProject()) {
+    const user = currentUser;
+    const record = currentPackingListMeta;
+    const revision = syncMeta.stateRevision;
+    if (!isOwnedProject(record,user?.id) || record.id !== listId || !await matchesTaskAccount(user) ||
+        !Number.isSafeInteger(revision) || state.activeLayoutId !== listId) throw Error("Нет доступа к проекту");
+    const body = buildListSaveBody({forceOverwrite:false});
+    body.affectedLayoutIds = [listId];
+    body.changeScope = "layout";
+    const previous = await decodeProject(record,listId,user.id);
+    checkArchive(previous.payload,body.payload,listId);
+    body.payload = await encodeProject({...body.payload,activeLayoutId:listId}, listId);
+    if (currentUser?.id !== user.id || activeProject() !== listId || syncMeta.stateRevision !== revision)
+      throw Error("Проект изменился");
+    const data = await apiFetch("/bike-packing/lists/" + listId, {
+      method:"PUT", timeoutMs:LIST_SAVE_API_TIMEOUT_MS, body:JSON.stringify(body)
+    });
+    if (currentUser?.id !== user.id || activeProject() !== listId ||
+        !isOwnedProject(data.list,user.id) || data.list.id !== listId || data.list.stateRevision !== revision + 1)
+      throw Error("Не удалось подтвердить сохранение проекта");
+    rememberCurrentPackingListRecord(data);
+    return data;
+  }
+  if (isProjectId(listId) || isProjectId(state.activeLayoutId) || state.taskBoardId)
+    throw Error("Откройте проект заново");
   const requestBody = buildListSaveBody({ forceOverwrite });
   const body = JSON.stringify(requestBody);
   const report = syncPayloadSizeReport(requestBody.payload, body);
@@ -7982,6 +8071,12 @@ async function preflightRemoteSaveConflict({ notify = false, preferredLayout = n
 }
 
 async function handleRemoteSaveConflict(error, options = {}) {
+  if (activeProject()) {
+    // A conflicting PUT can contain the compact transport payload. Resolve
+    // against a fresh, owner-checked, decoded snapshot before offering a merge.
+    const record = await fetchRemoteListStateSnapshot(activeProject());
+    error = {data:{record}};
+  }
   return handleRemoteSaveConflictFlow(error, {
     runtime: {
       get appUnlocked() { return appUnlocked; },
@@ -8185,7 +8280,7 @@ async function loadRemoteState(options = {}) {
       clearStaleDirtyFlagIfNoLocalChanges,
       cloneStateForSync,
       createEmptyUserState,
-      canUseCachedStartupState,
+      canUseCachedStartupState: options => !activeProject() && canUseCachedStartupState(options),
       currentPackingListId: () => currentPackingListId || remoteRecordId(currentPackingListMeta),
       fetchRemoteListFreshnessRecord,
       fetchRemoteStateRecord,
@@ -8245,7 +8340,34 @@ async function loadRemoteState(options = {}) {
   }
 }
 
+function liveListTarget() {
+  if (!listEventsAvailable || !currentUser?.id || !currentPackingListId ||
+      !window.WebSocket || document.hidden || !navigator.onLine || isForcedOffline() ||
+      isOfflineRememberedSession() || isGuestSession() || isSharedListLinkRoute() ||
+      isPublicLayoutContext() || isPublicTemplateListId(currentPackingListId)) return null;
+  return { userId: currentUser.id, listId: currentPackingListId };
+}
+
+function boardEditInProgress() {
+  return Boolean(draggingItemId || draggingContainerId || editingItemTitleId || editingContainerId ||
+    document.querySelector("dialog[open]"));
+}
+
 function startRemoteStateWatcher() {
+  if (!listEvents) {
+    listEvents = createListEvents({
+      current: liveListTarget,
+      busy: () => initialRemoteLoadPending || remoteRefreshInFlight || remoteStateLoadPromise ||
+        syncInFlight || syncMeta.dirty || photoUploadInFlight || boardEditInProgress(),
+      refresh: () => checkRemoteStateFreshness({ preferredLayout: preferredCurrentLayoutRef() })
+    });
+    window.addEventListener("offline", listEvents.stop);
+    window.addEventListener("online", listEvents.update);
+    window.addEventListener("pagehide", listEvents.stop);
+    window.addEventListener("pageshow", listEvents.update);
+    document.addEventListener("visibilitychange", listEvents.update);
+  }
+  listEvents.update();
   if (remoteRefreshTimer) window.clearInterval(remoteRefreshTimer);
   remoteRefreshTimer = window.setInterval(() => {
     if (isSharedListLinkRoute()) return;
@@ -8257,11 +8379,16 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
   if (isForcedOffline()) return;
   if (isSharedListLinkRoute()) return;
   if (isPublicLayoutContext()) return;
-  if (!currentUser || remoteRefreshInFlight || photoUploadInFlight) return;
+  if (!currentUser || remoteRefreshInFlight || photoUploadInFlight || boardEditInProgress()) return;
   if (recoverUnsyncedLocalChanges("remote-freshness")) return;
   if (syncMeta.dirty) return;
   if (document.hidden) return;
   const previousServerUpdatedAt = syncMeta.serverUpdatedAt;
+  const previousUser = currentUser.id;
+  const previousList = currentPackingListId;
+  const stale = () => currentUser?.id !== previousUser || currentPackingListId !== previousList ||
+    isPublicLayoutContext() || isForcedOffline() || boardEditInProgress() || syncMeta.dirty ||
+    document.hidden || photoUploadInFlight;
   try {
     remoteRefreshInFlight = true;
     const listId = currentPackingListId || remoteRecordId(currentPackingListMeta) || syncMeta.listId;
@@ -8277,6 +8404,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
       updateSyncUi();
       return;
     }
+    if (stale()) return;
     if (!hasListFreshnessSignal(freshness)) {
       console.info("[bike-packing] Remote freshness check returned no revision/hash; skipped full state polling", {
         listId
@@ -8293,7 +8421,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
     const preferred = preferredLayout || preferredCurrentLayoutRef();
     let entityChangesApplied = false;
     try {
-      const changesResult = await tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout: preferred });
+      const changesResult = await tryApplyRemoteEntityChanges(listId, freshness, { preferredLayout: preferred, stale });
       entityChangesApplied = Boolean(changesResult?.applied);
       if (!entityChangesApplied) {
         console.info("[bike-packing] Entity changes feed fell back to full state refresh", {
@@ -8308,7 +8436,9 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
         message: error?.message || String(error || "")
       });
     }
-    if (!entityChangesApplied && !photoUploadInFlight && !syncMeta.dirty && !hasPendingLocalPhotos(state)) await loadRemoteState({ preferredLayout: preferred });
+    if (!entityChangesApplied && !stale() && !hasPendingLocalPhotos(state)) {
+      await loadRemoteState({ preferredLayout: preferred, stale });
+    }
     const serverChanged = previousServerUpdatedAt &&
       syncMeta.serverUpdatedAt &&
       previousServerUpdatedAt !== syncMeta.serverUpdatedAt;
@@ -10969,6 +11099,7 @@ function switchView(view) {
 
 function render() {
   ensureGuestPublicScope();
+  listEvents?.update();
   if (taskController.update()) applyStaticTranslations();
   capturePackingScroll();
   document.body.classList.toggle("shared-layout-view", isSharedLayoutView());

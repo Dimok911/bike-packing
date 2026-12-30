@@ -14,7 +14,7 @@ export async function persistRecoveredLayoutQuantityMigration({ remoteState, run
   return true;
 }
 
-export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDirtySave = false, preferredLayout = null } = {}) {
+export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDirtySave = false, preferredLayout = null, stale = null } = {}) {
   const state = runtime.state;
   const syncMeta = runtime.syncMeta;
   const {
@@ -184,6 +184,7 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
       }
     }
     let data = await fetchRemoteStateRecord();
+    if (stale?.()) return;
     let record = data.record;
     let remoteState = normalizeRemoteState(record?.payload);
     if (!remoteState && data.source === "list") {
@@ -194,6 +195,7 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
         prefix: localText("Requesting personal layouts again", "Повторно запрашиваю личные укладки")
       });
       data = await fetchRemoteStateRecord();
+      if (stale?.()) return;
       record = data.record;
       remoteState = normalizeRemoteState(record?.payload);
     }

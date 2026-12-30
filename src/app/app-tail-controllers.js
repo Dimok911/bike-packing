@@ -4004,7 +4004,7 @@ function renderContainerContents(containerId) {
   return container.order.map((entry) => {
     if (entry.type === "item") {
       const item = state.items[entry.id];
-      if (!item || (taskView.enabled && taskView.onlyOpen && isItemPacked(item.id)) || (!isFilterContextActive() && !matchesFilters(item))) return "";
+      if (!item || (taskView.enabled && (item.origin?.archived || (taskView.onlyOpen && isItemPacked(item.id)))) || (!isFilterContextActive() && !matchesFilters(item))) return "";
       if (isItemRemovedFromActiveLayout(item)) return "";
       return renderItemCard(item);
     }
@@ -9509,6 +9509,7 @@ function matchesCollectionFilter(item) {
 }
 
 function matchesItemFieldsFilter(item, { includeContainerPath = false, ignoreLocation = false, ignoreCategories = false } = {}) {
+  if (taskView.enabled && item?.origin?.archived) return false;
   return matchesItemFieldsFilterValue(taskView.enabled && refs.searchInput.value.trim() ? taskSearchRecord(item) : item, {
     query: refs.searchInput.value,
     location: refs.locationFilter.value,
