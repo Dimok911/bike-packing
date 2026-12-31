@@ -2,12 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createListEvents } from "../../src/sync/list-events.js";
 
-function fixture(refresh) {
+function fixture(refresh,catalog) {
   let index = 0;
   const timers = new Map(), sockets = [];
   const input = { target: { userId: "work", listId: "list-1" }, editing: false };
   const events = createListEvents({
-    current: () => input.target, busy: () => input.editing, refresh,
+    current: () => input.target, busy: () => input.editing, refresh, catalog,
     later(callback, ms) { timers.set(++index, { callback, ms }); return index; },
     cancel: id => timers.delete(id), random: () => 0,
     connect(url) {
@@ -25,6 +25,26 @@ function fixture(refresh) {
   events.update();
   return { input, events, advance, timers, sockets };
 }
+
+test("project events refresh only the selector and ignore stale subscriptions",async()=>{
+  const received=[];
+  let checks=0;
+  const {input,events,sockets,advance}=fixture(async()=>{checks++},signal=>received.push(signal));
+  const ws=sockets[0];
+  assert.equal(events.connected(),false);
+  ws.onopen();
+  await advance(50);
+  assert.equal(events.connected(),true);
+  input.editing=true;
+  ws.onmessage({data:"projects"});
+  input.target={userId:"another",listId:"different"};
+  ws.onmessage({data:"projects"});
+  events.update();
+  assert.equal(events.connected(),false);
+  assert.equal(checks,1);
+  assert.deepEqual(received,["ready","projects","closed"]);
+  events.stop();
+});
 
 test("coalesce a burst, defer during edits and run one more check for an in-flight event", async () => {
   let count=0, release;

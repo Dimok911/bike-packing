@@ -269,5 +269,5 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
     }
     return previouslyEnabled;
   }
-  return {update};
+  return {update, catalog:projects.catalog};
 }

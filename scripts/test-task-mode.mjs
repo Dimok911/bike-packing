@@ -39,6 +39,7 @@ async function run(browser,work,mobile) {
   const record = {id:"demo-list",title:"Test",visibility:"private",payload};
   const live = process.argv.includes("--live");
   const projects = process.argv.includes("--projects");
+  const pushed = projects && process.argv.includes("--push");
   const projectId = "bp-task-" + "b".repeat(28);
   const meta = {id:projectId,title:"VDOC",isDefault:false,sourceType:"user",role:"owner",visibility:"private",
     ownerId:user.id,tags:["bike-packing:private-tasks-v1"]};
@@ -130,7 +131,7 @@ async function run(browser,work,mobile) {
       else if (path.endsWith("/bike-packing/authorization")) json = {ok:true,authorization:{version:1,role:"user",capabilities:[]}};
       else if (path.endsWith("/bike-packing/lists")) {
         catalogReads++;
-        json = {ok:true,lists:projects?catalog:[record],liveEvents:live || projects};
+        json = {ok:true,lists:projects?catalog:[record],liveEvents:live || projects,projectEvents:pushed};
       }
       else if (projects && revoked && path.endsWith("/"+projectId)) {
         assert.equal(req.method(),"GET");
@@ -225,6 +226,10 @@ async function run(browser,work,mobile) {
       const initialLoads=loads;
       const added=picker.locator('option[value="'+extra.id+'"]');
       const wake=async event=>{
+        if (pushed) {
+          projectSocket.send("projects");
+          return;
+        }
         await page.waitForTimeout(1600);
         await page.evaluate(name=>window.dispatchEvent(new Event(name)),event);
       };
@@ -236,9 +241,17 @@ async function run(browser,work,mobile) {
       assert.equal(await picker.locator("option").count(),3);
       assert.equal(loads,initialLoads);
       extra.title="Scheduled update";
+      const beforeTick=catalogReads;
       await page.waitForTimeout(1600);
       await page.evaluate(()=>{for (const tick of window.catalogTicks) tick();});
+      if (pushed) {
+        await page.waitForTimeout(250);
+        assert.equal(catalogReads,beforeTick);
+        assert.equal(await added.textContent(),"New project");
+        for(let i=0;i<6;i++) projectSocket.send("projects");
+      }
       await added.filter({hasText:"Scheduled update"}).waitFor({state:"attached"});
+      assert.equal(catalogReads,beforeTick+1);
       assert.ok(projectSocket);
       project.payload.containers.done.name="Updated via MCP";
       project.stateRevision++;
@@ -317,6 +330,7 @@ async function run(browser,work,mobile) {
       const beforeFocus=catalogReads;
       await picker.dispatchEvent("pointerdown");
       await picker.dispatchEvent("focus");
+      if (pushed) projectSocket.send("projects");
       await added.waitFor({state:"detached"});
       assert.equal(catalogReads,beforeFocus+1);
       assert.equal(loads,initialLoads);

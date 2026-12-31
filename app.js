@@ -8412,6 +8412,7 @@ function startRemoteStateWatcher() {
   if (!listEvents) {
     listEvents = createListEvents({
       current: liveListTarget,
+      catalog: taskController.catalog,
       busy: () => initialRemoteLoadPending || remoteRefreshInFlight || remoteStateLoadPromise ||
         syncInFlight || syncMeta.dirty || photoUploadInFlight || boardEditInProgress(),
       refresh: () => checkRemoteStateFreshness({ preferredLayout: preferredCurrentLayoutRef() })
@@ -8426,10 +8427,12 @@ function startRemoteStateWatcher() {
   if (remoteRefreshTimer) window.clearInterval(remoteRefreshTimer);
   remoteRefreshTimer = window.setInterval(() => {
     if (isSharedListLinkRoute()) return;
+    if (taskView.enabled && listEvents.connected() && !taskRefreshFailed) return;
     checkRemoteStateFreshness({ preferredLayout: preferredCurrentLayoutRef() });
   }, REMOTE_REFRESH_INTERVAL_MS);
 }
 
+let taskRefreshFailed = false;
 async function checkRemoteStateFreshness({ notify = false, preferredLayout = null } = {}) {
   if (isForcedOffline()) return;
   if (isSharedListLinkRoute()) return;
@@ -8447,6 +8450,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
     document.hidden || photoUploadInFlight;
   try {
     remoteRefreshInFlight = true;
+    taskRefreshFailed = true;
     const listId = currentPackingListId || remoteRecordId(currentPackingListMeta) || syncMeta.listId;
     if (!listId) return;
     let freshness = null;
@@ -8469,6 +8473,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
       return;
     }
     if (!listFreshnessChanged(syncMeta, freshness)) {
+      taskRefreshFailed = false;
       await verifyLocalHistoryFromServer(listId);
       updateSyncUi();
       return;
@@ -8498,6 +8503,7 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
     const serverChanged = previousServerUpdatedAt &&
       syncMeta.serverUpdatedAt &&
       previousServerUpdatedAt !== syncMeta.serverUpdatedAt;
+    if (!stale()) taskRefreshFailed = listFreshnessChanged(syncMeta, freshness);
     if (notify && serverChanged && !syncMeta.dirty) {
       showToast(localText("Latest server changes loaded.", "Подтянуты свежие изменения с сервера."), "success");
     }
