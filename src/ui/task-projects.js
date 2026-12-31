@@ -1,4 +1,5 @@
 import {isOwnedProject,isProjectId} from "../sync/task-project.js";
+import {REMOTE_REFRESH_INTERVAL_MS} from "../config/constants.js";
 
 const key = user => "bp:tasks:v1:" + user.id + ":project";
 
@@ -16,7 +17,7 @@ export function leaveMissingProject(user,id) {
   location.reload();
 }
 
-export function projectPicker({current, apiFetch, english, canLeave, message, active}) {
+export function projectPicker({current, apiFetch, english, canLeave, message, active, offline}) {
   const label = document.createElement("label");
   label.className = "task-project-picker";
   const caption = document.createElement("span");
@@ -26,8 +27,16 @@ export function projectPicker({current, apiFetch, english, canLeave, message, ac
   const tr = (ru,en) => english() ? en : ru;
   let generation = 0;
   let allowed = new Set();
+  let controller, timer;
+  let owner = "", loading = false, lastAttempt = -Infinity;
+  let signature = "";
   function hide() {
     generation++;
+    controller?.abort();
+    clearInterval(timer);
+    loading = false;
+    owner = signature = "";
+    lastAttempt = -Infinity;
     label.remove();
     select.replaceChildren();
     allowed.clear();
@@ -54,26 +63,52 @@ export function projectPicker({current, apiFetch, english, canLeave, message, ac
   select.onchange = () => {
     if (!change(select.value)) select.value = active();
   };
-  async function show() {
+  function show() {
     hide();
-    const version = generation;
     const user = current();
     if (!user) return;
+    owner = user.id;
     caption.textContent = tr("Проект","Project");
     select.append(new Option(tr("Основная доска","Main board"),""));
     if (active()) select.append(new Option(tr("Текущий проект","Current project"),active()));
     select.value = active();
     document.querySelector(".layout-select-control").before(label);
+    controller = new AbortController();
+    const options = {signal:controller.signal};
+    const wake = () => void refresh();
+    window.addEventListener("focus",wake,options);
+    window.addEventListener("online",wake,options);
+    window.addEventListener("pageshow",wake,options);
+    document.addEventListener("visibilitychange",wake,options);
+    select.addEventListener("pointerdown",wake,options);
+    select.addEventListener("focus",wake,options);
+    timer = setInterval(wake,REMOTE_REFRESH_INTERVAL_MS);
+    return refresh(true);
+  }
+  async function refresh(initial=false) {
+    const version = generation;
+    const valid = () => version === generation && owner && current()?.id === owner && label.isConnected;
+    if (!valid() || document.hidden || !navigator.onLine || offline?.() || loading ||
+        performance.now()-lastAttempt < 1500) return;
+    loading = true;
+    lastAttempt = performance.now();
     try {
-      const data = await apiFetch("/bike-packing/lists",{connectionFailureMode:"background"});
-      if (version !== generation || current()?.id !== user.id) return;
-      const projects = data.lists.filter(l => isOwnedProject(l,user.id));
+      const data = await apiFetch("/bike-packing/lists",{connectionFailureMode:"background",silentErrors:!initial});
+      if (!valid() || offline?.()) return;
+      const projects = data.lists.filter(l => isOwnedProject(l,owner));
+      // A card edit changes updatedAt and can reorder the API response. Keep
+      // the native select and its options intact unless the catalog changed.
+      const next = JSON.stringify(projects.map(p=>[p.id,p.title]).sort(([a],[b])=>a.localeCompare(b)));
+      if (signature === next) return;
+      signature = next;
       allowed = new Set(projects.map(l=>l.id));
       select.replaceChildren(select.options[0],...projects.map(l => new Option(l.title, l.id)));
       if (active() && !allowed.has(active())) select.append(new Option(tr("Недоступен","Unavailable"),active()));
       select.value = active();
     } catch {
-      if (version === generation) message(tr("Не удалось загрузить список проектов.","Could not load projects."));
+      if (initial && valid()) message(tr("Не удалось загрузить список проектов.","Could not load projects."));
+    } finally {
+      if (version === generation) loading = false;
     }
   }
   return {hide,show,change,active};
