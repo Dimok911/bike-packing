@@ -1,6 +1,6 @@
 import { getPhotoCacheScope } from "../sync/photos.js";
 import { taskDetails, taskView } from "../ui/task-mode.js";
-import { isTaskLayout, taskSearchRecord } from "../state/task-layout.js";
+import { isTaskLayout, preserveClosedColumns, taskSearchRecord } from "../state/task-layout.js";
 import { syncLayoutPhotoUpload } from "../sync/layout-draft-photo-uploads.js";
 import { createLayoutPhotoSummary } from "../ui/layout-photo-summary.js";
 import { openPhotoLightbox } from "../ui/photo-gallery.js";
@@ -1250,8 +1250,10 @@ function applyRootContainerDialogPlacement() {
   if (!layout) return false;
   if (warnLockedLayoutMutation(layoutId)) return false;
   const currentIds = layout.rootContainerIds || [];
-  if (snapshotsEqual(currentIds, runtime.rootContainerDialogPendingRootIds)) return false;
-  layout.rootContainerIds = [...runtime.rootContainerDialogPendingRootIds];
+  const proposed = runtime.rootContainerDialogPendingRootIds;
+  const nextIds = taskView.enabled ? preserveClosedColumns(currentIds, proposed, state.containers) : [...proposed];
+  if (snapshotsEqual(currentIds, nextIds)) return false;
+  layout.rootContainerIds = nextIds;
   touchLayout(layoutId);
   return true;
 }
@@ -4937,10 +4939,11 @@ function renderSharedSettingsView() {
 
 function renderLayoutEditor() {
   const layoutId = getActiveEditableLayoutId();
+  const layout = state.layouts[layoutId];
   return renderLayoutEditorHtml({
     containerWeight,
     containers: state.containers,
-    layout: state.layouts[layoutId],
+    layout: taskView.enabled && layout ? {...layout,rootContainerIds:getVisibleLayoutRootIds(layout)} : layout,
     t
   });
 }
@@ -9480,9 +9483,10 @@ function isItemInActiveLayout(item) {
 }
 
 function getVisibleLayoutRootIds(layout = getPublishedWorkLayout()) {
-  return getVisibleLayoutRootIdsForState(state, layout, {
+  const ids = getVisibleLayoutRootIdsForState(state, layout, {
     includeGenerated: isReadOnlyStateScope() || isAdminEditablePublishedLayout(layout?.id)
   });
+  return taskView.enabled ? ids.filter(id=>!state.containers[id]?.origin?.archived) : ids;
 }
 
 function matchesFilters(item) {
@@ -9551,6 +9555,7 @@ function matchesRootContainerFieldsFilter(container, { ignoreLocation = false } 
 }
 
 function matchesContainerFieldsFilter(container, { ignoreLocation = false, ignoreCategories = false } = {}) {
+  if (taskView.enabled && container?.origin?.archived) return false;
   const containerLocation = container.location || defaultRootContainerLocation(state);
   return matchesRootContainerFieldsFilterValue(container, {
     query: refs.searchInput.value,
@@ -9568,6 +9573,7 @@ function isRootContainerInActiveLayout(containerId) {
 }
 
 function isRootContainerForEditor(container) {
+  if (taskView.enabled && container?.origin?.archived) return false;
   return isRootContainerForEditorForState(state, getPublishedWorkLayout(), container);
 }
 

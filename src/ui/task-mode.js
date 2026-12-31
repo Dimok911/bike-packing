@@ -1,5 +1,6 @@
 import { createTaskAccess, matchesTaskAccount } from "../auth/task-access.js";
 import { escapeHtml } from "../utils/html.js";
+import { openTaskArchive } from "./task-archive.js";
 
 const labels = {
   "app.title": ["Задачи","Tasks"], "labels.layout": ["Проект","Project"],
@@ -70,7 +71,7 @@ function button(label, action) {
   return btn;
 }
 
-export function installTaskMode({ current, apiFetch, refresh, english, editStage, projects, readItem }) {
+export function installTaskMode({ current, apiFetch, refresh, english, editStage, projects, readItem, readArchive }) {
   const head = document.querySelector(".topbar h1");
   const access = createTaskAccess({ current, apiFetch });
   const tools = document.createElement("div");
@@ -85,6 +86,7 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
     } catch { return null; }
   }
   function show(next) {
+    archiveDialog?.close();
     taskView.onlyOpen = false;
     taskView.showAllStages = false;
     taskView.expanded.clear();
@@ -215,7 +217,25 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
     tools.append(control);
     return control;
   });
+  let archiveDialog = null;
+  const archiveButton = button("",()=>{
+    if (!taskView.enabled || !owner || current()?.id !== owner.id || archiveDialog?.open) return;
+    const model = readArchive?.();
+    if (!model || model.id !== projects.active()) return;
+    const panel = openTaskArchive(model,tr);
+    panel.dataset.projectId = model.id;
+    archiveDialog = panel;
+    panel.addEventListener("close",()=>{
+      if (archiveDialog === panel) archiveDialog = null;
+    },{once:true});
+  });
+  archiveButton.id = "taskArchiveButton";
+  archiveButton.setAttribute("aria-haspopup","dialog");
+  tools.append(archiveButton);
   function updateTools() {
+    if (archiveDialog?.open && archiveDialog.dataset.projectId !== projects.active()) archiveDialog.close();
+    archiveButton.hidden = !projects.active();
+    archiveButton.textContent = tr("Архив","Archive");
     const names = [tr("Только невыполненные","Only open"),tr("Картинки","Images"),tr("Заметки","Notes"),tr("Все статусы","All statuses")];
     filters.forEach((b,i)=>{
       b.textContent = names[i];

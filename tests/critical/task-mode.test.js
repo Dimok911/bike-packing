@@ -1,8 +1,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createTaskAccess, matchesTaskAccount } from "../../src/auth/task-access.js";
-import { TASK_LAYOUT_ID, isTaskLayout, taskSearchRecord } from "../../src/state/task-layout.js";
+import { TASK_LAYOUT_ID, isTaskLayout, preserveClosedColumns, taskSearchRecord } from "../../src/state/task-layout.js";
+import { taskArchive, archiveMatches } from "../../src/ui/task-archive.js";
 import { taskDetails, taskView } from "../../src/ui/task-mode.js";
+
+test("closing a column keeps its position and cards out of visible placement changes", () => {
+  const original = Object.freeze(["a","b","c","d"]);
+  const closed = {origin:{archived:true}};
+  const containers = {a:{},b:closed,c:{},d:closed};
+  assert.deepEqual(preserveClosedColumns(original,["c","a"],containers),["c","b","a","d"]);
+  assert.deepEqual(preserveClosedColumns(original,["c","a","x"],containers),["c","b","a","d","x"]);
+});
+
+test("archive reads only the current board, including archived cards in active columns", () => {
+  const arrangement = {rootContainerIds:["a","b"],containers:{
+    a:{itemIds:["1","2","foreign"]},b:{itemIds:["3"]}},items:{1:"a",2:"a",3:"b"}};
+  const state = {activeLayoutId:"work",layouts:{work:{arrangement},other:{arrangement}},
+    containers:{a:{},b:{origin:{archived:true}}},items:{
+      1:{name:"✅ 052 · Name",origin:{archived:true,number:123}},2:{name:"Active"},
+      3:{name:"VID-010 · Video",origin:{archived:true}},foreign:{origin:{archived:true}}}};
+  const before = structuredClone(state);
+  assert.equal(taskArchive(state,"other"),null);
+  const {groups,cards} = taskArchive(state,"work");
+  assert.deepEqual(groups.map(g=>[g.closed,g.count]),[[false,1],[true,1]]);
+  assert.ok(archiveMatches(cards[0],"№52") && archiveMatches(cards[0],"#123"));
+  assert.ok(archiveMatches(cards[1],"10") && !archiveMatches(cards[1],"1"));
+  assert.deepEqual(state,before);
+});
 
 test("task publication is opt-in for unset cards and independent of completion", () => {
   const item = { id: "card", name: "Example", publication: "unpublished", done: true };

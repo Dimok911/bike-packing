@@ -52,19 +52,31 @@ async function run(browser,work,mobile) {
     data.activeLayoutId = data.taskBoardId = board.id = projectId;
     board.name = meta.title;
     data.layouts[projectId] = board;
+    const history = ["closed1","closed2","closed3"];
+    board.rootContainerIds = [...roots,...history];
+    board.arrangement.rootContainerIds = [...board.rootContainerIds];
+    for (const key of history) {
+      data.containers[key]={id:key,name:"History "+key,weight:0,origin:{archived:true}};
+      board.arrangement.containers[key]={parentId:"",childIds:[],itemIds:[],order:[]};
+    }
     const rows = [];
     for(let i=0; i<284; i++) {
       const key = i===0 ? "card" : i===1 ? "empty" : "fixture-"+i;
       if (i>=2) {
         const a = board.arrangement;
-        a.items[key]="todo"; a.itemQuantities[key]=1;
-        a.containers.todo.itemIds.push(key);
-        a.containers.todo.order.push({type:"item",id:key});
+        const dest = i<198 ? "todo" : i<202 ? "closed1" : i<281 ? "closed2" : "closed3";
+        a.items[key]=dest; a.itemQuantities[key]=1;
+        a.containers[dest].itemIds.push(key);
+        a.containers[dest].order.push({type:"item",id:key});
       }
       data.items[key]={id:key,name:"Project item "+i,quantity:1,weight:0,
         origin:{number:i+1,archived:i>=197},publication:"unpublished",links:["https://example.invalid/"+i]};
       rows.push([key,i ? "Текст ".repeat(387) : noteText,i<268 ? [{text:"Comment "+i}] : []]);
     }
+    data.items["fixture-197"].name="PR №991 · Archived <test>";
+    data.items["fixture-197"].links.push("javascript:void(0)");
+    rows[197][2][0].text="Needle <b>example</b>";
+    rows[283][1]+="End of history";
     data.taskTextGzip = gzipSync(JSON.stringify(rows)).toString("base64");
     project = {...meta,stateRevision:7,updatedAt:new Date().toISOString(),payload:data};
   }
@@ -170,6 +182,7 @@ async function run(browser,work,mobile) {
       assert.equal(projectReads,0);
       if (!work) {
         assert.equal(await page.locator("#taskProject").count(),0);
+        assert.equal(await page.locator("#taskArchiveButton").isVisible(),false);
         return;
       }
       await page.locator(".task-entry").waitFor();
@@ -186,6 +199,40 @@ async function run(browser,work,mobile) {
       assert.equal(await picker.inputValue(),projectId);
       assert.ok((await note.textContent()).length < 400);
       assert.equal(await page.locator('#packingView [data-item-id="fixture-283"]').count(),0);
+      assert.equal(await page.locator('#packingView [data-item-id="fixture-197"]').count(),0);
+      assert.equal(await page.locator("#packingView").getByText(/History closed/).count(),0);
+      const archive=page.locator("#taskArchiveButton"), panel=page.locator("dialog.task-archive[open]");
+      await archive.click();
+      await panel.waitFor();
+      const tabs=panel.locator(".archive-tabs button"), query=panel.locator("input");
+      const results=panel.locator(".archive-results strong"), detail=panel.locator(".archive-detail");
+      assert.match(await tabs.first().innerText(),/87$/);
+      assert.match(await tabs.last().innerText(),/3$/);
+      assert.ok(await panel.evaluate(p=>p.scrollWidth<=p.clientWidth && p.getBoundingClientRect().left>=0 && p.getBoundingClientRect().right<=innerWidth+1));
+      assert.equal(await results.count(),40);
+      await panel.locator(".archive-results button").last().click();
+      assert.equal(await results.count(),80);
+      for(const q of ["#284","end of history","Project item 283","№991","needle"]) {
+        await query.fill(q);
+        assert.equal(await results.count(),1);
+        assert.match(await results.first().innerText(),/991|283/);
+      }
+      await results.first().click();
+      assert.match(await detail.innerText(),/Needle <b>example<\/b>/);
+      assert.deepEqual(await detail.locator("a").evaluateAll(links=>links.map(a=>a.href)),["https://example.invalid/197"]);
+      assert.equal(await detail.locator("input,select,textarea,b").count(),0);
+      await detail.locator("button").click();
+      assert.equal(await query.inputValue(),"needle");
+      await tabs.last().click();
+      assert.equal(await results.count(),3);
+      await results.last().click();
+      assert.equal(await results.count(),3);
+      await page.keyboard.press("Escape");
+      await panel.waitFor({state:"detached"});
+      await archive.click();
+      await panel.locator(".archive-bar button").click();
+      await panel.waitFor({state:"detached"});
+      assert.equal(projectPuts,0);
       await note.click();
       assert.equal(await note.textContent(),noteText);
       await note.click();
@@ -201,6 +248,9 @@ async function run(browser,work,mobile) {
       assert.equal(rows.flatMap(r=>r[2]).length,268);
       assert.equal(rows.find(r=>r[0]==="card")[1],noteText+" — исправлено");
       assert.equal(project.payload.items.card.origin.number,1);
+      assert.equal(project.payload.items["fixture-197"].origin.archived,true);
+      assert.equal(project.payload.containers.closed3.origin.archived,true);
+      assert.deepEqual(project.payload.layouts[projectId].arrangement.containers.closed3.itemIds,["fixture-281","fixture-282","fixture-283"]);
       assert.deepEqual(project.payload.items.card.links,["https://example.invalid/0"]);
       await page.reload();
       await note.waitFor({timeout:15000});
@@ -209,6 +259,7 @@ async function run(browser,work,mobile) {
       await note.click();
       await picker.selectOption("");
       await page.getByText("Проверить подключение MCP",{exact:true}).first().waitFor();
+      assert.equal(await archive.isVisible(),false);
       assert.equal(writes.length,0);
       assert.equal(projectPuts,1);
       assert.equal(mails,1);
@@ -317,7 +368,11 @@ async function run(browser,work,mobile) {
     await card.waitFor();
     await page.locator("#searchInput").fill("");
     await page.locator('#packingView [data-item-id="empty"]').waitFor();
+    assert.equal(await card.locator(".task-stage").count(),0);
+    await page.locator('[data-task-toggle="showAllStages"]').click();
     await card.locator(".task-stage").selectOption("pending");
+    await page.locator('[data-task-toggle="showAllStages"]').click();
+    assert.equal(await card.locator(".task-stage").inputValue(),"pending");
     await Promise.race([firstWrite,page.waitForTimeout(5000)]);
     assert.ok(writes.length);
     await card.locator("[data-toggle-packed]").click();
