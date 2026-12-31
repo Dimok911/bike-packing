@@ -727,6 +727,8 @@ import {
   STARTUP_CACHE_INTEGRITY_VERSION
 } from "./src/sync/list-freshness.js";
 import { shouldRecoverUnsyncedLocalChanges } from "./src/sync/local-dirty.js";
+import { createConfirmedBaseline } from "./src/sync/confirmed-baseline.js";
+import { pausedSyncMessage } from "./src/sync/defer-conflict.js";
 import {
   createLegacyPersonalSyncWriteBlockedError,
   shouldBlockLegacyPersonalSyncWriteFallback
@@ -1168,6 +1170,7 @@ const missingDemoPublicTemplates = {};
 applyPublicTemplateLanguage();
 
 let localStorageScopeKey = GUEST_STORAGE_SCOPE;
+const confirmedBaseline = createConfirmedBaseline();
 let applyingLayoutArrangement = false;
 let hadLocalStateAtStartup = hasLocalSavedState();
 const startupSyncMeta = loadSyncMeta();
@@ -2267,6 +2270,7 @@ function activateLocalStorageScope(scopeKey) {
   const nextScope = scopeKey || GUEST_STORAGE_SCOPE;
   if (nextScope === localStorageScopeKey) return false;
   const previousScope = localStorageScopeKey;
+  confirmedBaseline.clear();
   localStorageScopeKey = nextScope;
   setPhotoCacheScope(nextScope);
   offlinePhotoRenderCoordinator.activateScope(nextScope);
@@ -2317,6 +2321,7 @@ function resetGuestDemoScopeToCanonical() {
     ACTIVE_LAYOUT_CHOICE_SOURCE_KEY,
     ACTIVE_PRIVATE_LAYOUT_CHOICE_KEY
   ]);
+  confirmedBaseline.clear();
   localStorageScopeKey = GUEST_STORAGE_SCOPE;
   setPhotoCacheScope(GUEST_STORAGE_SCOPE);
   offlinePhotoRenderCoordinator.activateScope(GUEST_STORAGE_SCOPE);
@@ -3772,15 +3777,20 @@ function hasStoredLocalValue(key, scope = localStorageScopeKey) {
 
 function loadBaseState() {
   try {
-    const parsed = JSON.parse(localStorage.getItem(scopedLocalStorageKey(BASE_STATE_KEY)));
-    return historySnapshot(parsed);
+    const parsed = confirmedBaseline.read(scopedLocalStorageKey(BASE_STATE_KEY), key => localStorage.getItem(key));
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
 }
 
 function saveBaseState(nextState = state) {
-  writeLargeScopedLocalValue(BASE_STATE_KEY, JSON.stringify(nextState), { clearRecovery: true });
+  const json = JSON.stringify(nextState);
+  confirmedBaseline.remember(scopedLocalStorageKey(BASE_STATE_KEY), json);
+  if (!writeLargeScopedLocalValue(BASE_STATE_KEY, json, { clearRecovery: !activeProject() })) {
+    // A previous revision on disk must not be used after a reload.
+    removeScopedLocalValue(BASE_STATE_KEY);
+  }
 }
 
 function loadRecoverySnapshots() {
@@ -4599,7 +4609,7 @@ function saveState({ captureArrangement = true, sync = true } = {}) {
     return;
   }
   if (sync && !applyingRemoteState) {
-    if (!hasLocalSyncChanges()) {
+    if (!syncMeta.conflictPaused && !hasLocalSyncChanges()) {
       syncMeta.dirty = false;
       syncMeta.localUpdatedAt = syncMeta.lastSyncedLocalUpdatedAt || syncMeta.serverUpdatedAt || syncMeta.localUpdatedAt;
       saveSyncMeta();
@@ -4633,7 +4643,11 @@ function saveLayoutMutation(layoutId = state.activeLayoutId, { publishDelay = 90
 function hasLocalSyncChanges(baseState = loadBaseState()) {
   if (hasPendingLocalPhotos(state)) return true;
   if (!baseState) return true;
-  return !sameJson(serializeState({ forSync: true }), cloneStateForSync(baseState, { forSync: true }));
+  const local = serializeState({ forSync: true });
+  // Confirmed project snapshots have already been serialized. Running the
+  // layout projection twice (without activeLayoutId) can change the result.
+  if (activeProject() && sameJson(local, baseState)) return false;
+  return !sameJson(local, cloneStateForSync(baseState, { forSync: true }));
 }
 
 function recoverUnsyncedLocalChanges(reason = "local-dirty-recovery") {
@@ -4644,7 +4658,13 @@ function recoverUnsyncedLocalChanges(reason = "local-dirty-recovery") {
     readOnlyStateScope: isReadOnlyStateScope(),
     adminPublicEditScope: isAdminPublicEditScope(modeState),
     syncMeta,
-    hasLocalSyncChanges
+    hasLocalSyncChanges: () => {
+      const base = loadBaseState();
+      // Startup always fetches a project's snapshot. Missing storage alone
+      // cannot turn a clean project into an edit during a background check.
+      if (!base && activeProject()) return hasPendingLocalPhotos(state);
+      return hasLocalSyncChanges(base);
+    }
   })) {
     return false;
   }
@@ -4659,6 +4679,7 @@ function recoverUnsyncedLocalChanges(reason = "local-dirty-recovery") {
 
 function clearStaleDirtyFlagIfNoLocalChanges() {
   if (!syncMeta.dirty) return false;
+  if (syncMeta.conflictPaused) return false;
   if (hasLocalSyncChanges()) return false;
   syncMeta.dirty = false;
   syncMeta.localUpdatedAt = syncMeta.lastSyncedLocalUpdatedAt || syncMeta.serverUpdatedAt || syncMeta.localUpdatedAt;
@@ -5655,6 +5676,7 @@ function applyRemoteState(remoteState, updatedAt, integrityMeta = null, rawPaylo
   setActivePrivateScope();
   rememberPrivateServerLayoutChoice({ preferStored: !preferredLayoutId });
   saveBaseState(catalogRepairBase || serializeState({ forSync: true }));
+  delete syncMeta.conflictPaused;
   syncMeta.dirty = false;
   syncMeta.serverUpdatedAt = updatedAt || null;
   syncMeta.localUpdatedAt = updatedAt || null;
@@ -6223,6 +6245,7 @@ function updateSyncUi(message = "") {
     connectivityMessage ||
     offlinePhotoCacheController.currentMessage() ||
     message ||
+    (syncMeta.conflictPaused ? pausedSyncMessage(localText) : "") ||
     rememberedStatus.sync;
   stableSyncStatusMessageController.update(effectiveMessage, {
     transient: isTransientSyncProgressMessage(effectiveMessage)
@@ -6965,6 +6988,7 @@ async function confirmAuthMagicLink() {
 
 async function syncNow(options = {}) {
   const force = Boolean(options.force);
+  if (!force && syncMeta.conflictPaused) return;
   if (syncInFlight) {
     syncQueued = true;
     syncQueuedForce = syncQueuedForce || force;
@@ -8088,6 +8112,7 @@ async function handleRemoteSaveConflict(error, options = {}) {
     dependencies: {
       applyConflictChoices,
       applyRemoteState,
+      askConfirmDialog,
       askConflictResolution,
       blockRemoteIntegrityFailureIfNeeded,
       canLocalStateOverrideRemote,
@@ -8380,9 +8405,10 @@ async function checkRemoteStateFreshness({ notify = false, preferredLayout = nul
   if (isSharedListLinkRoute()) return;
   if (isPublicLayoutContext()) return;
   if (!currentUser || remoteRefreshInFlight || photoUploadInFlight || boardEditInProgress()) return;
+  if (document.hidden) return;
+  if ((syncInFlight && !notify) || remoteStateLoadPromise || syncMeta.conflictPaused) return;
   if (recoverUnsyncedLocalChanges("remote-freshness")) return;
   if (syncMeta.dirty) return;
-  if (document.hidden) return;
   const previousServerUpdatedAt = syncMeta.serverUpdatedAt;
   const previousUser = currentUser.id;
   const previousList = currentPackingListId;

@@ -1,5 +1,6 @@
 import { STARTUP_CACHE_INTEGRITY_VERSION } from "./list-freshness.js";
 import { layoutEntityRepairBaseState } from "../state/layout-entity-isolation.js";
+import { deferConflict } from "./defer-conflict.js";
 
 export function startupCacheAllowsEntityChanges(syncMeta) {
   return Number(syncMeta?.cacheIntegrityVersion) === STARTUP_CACHE_INTEGRITY_VERSION;
@@ -32,7 +33,6 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
     fetchRemoteListFreshnessRecord,
     fetchRemoteStateRecord,
     filterAutoResolvedMergeConflicts,
-    formatMergeConflicts,
     hasLocalSavedState,
     hasLocalSyncChanges = () => false,
     isForeignLocalSyncState,
@@ -97,6 +97,7 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
     return applied;
   };
   if (!runtime.currentUser) return;
+  if (syncMeta.conflictPaused && !runtime.initialRemoteLoadPending && !notifyDirtySave) return;
   if (isSharedListLinkRoute()) return;
   if (isPublicLayoutContext()) {
     runtime.appUnlocked = true;
@@ -276,9 +277,12 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
       return;
     }
 
-    const localJson = JSON.stringify(serializeState({ forSync: true }));
-    const remoteJson = JSON.stringify(cloneStateForSync(remoteState, { forSync: true }));
-    if (localJson !== remoteJson) {
+    const localSnapshot = serializeState({ forSync: true });
+    const remoteSnapshot = cloneStateForSync(remoteState, { forSync: true });
+    const equivalent = state.taskBoardId
+      ? sameJson(localSnapshot, remoteSnapshot)
+      : JSON.stringify(localSnapshot) === JSON.stringify(remoteSnapshot);
+    if (!equivalent) {
       if (isSuspiciousEmptyPackingState(state) && isMeaningfulPackingState(remoteState)) {
         await applyRemoteStateAndOfferGuestHandoff(remoteState, serverTimeText, remoteIntegrityMeta, remoteRawPayload, { preferredLayout });
         if (notifyDirtySave) showToast(localText(
@@ -295,14 +299,15 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
         await applyRemoteStateAndOfferGuestHandoff(remoteState, serverTimeText, remoteIntegrityMeta, remoteRawPayload, { allowDestructive: true, preferredLayout });
         return;
       }
-      if (shouldPreferLocalDirtyState || (!isInitialRemotePull && !serverChangedSinceLastSync(serverTime) && localTime >= serverTime)) {
+      const baseState = loadBaseState();
+      if (!syncMeta.conflictPaused && (baseState || !state.taskBoardId) &&
+          (shouldPreferLocalDirtyState || (!isInitialRemotePull && !serverChangedSinceLastSync(serverTime) && localTime >= serverTime))) {
         runtime.appUnlocked = true;
         renderInitialLocalFallbackIfNeeded();
         updateSyncUi(localText("Local changes are newer · sending to the server...", "Локальные изменения новее · отправляю на сервер..."));
         await saveRemoteState({ notify: notifyDirtySave });
         return;
       }
-      const baseState = loadBaseState();
       const localState = serializeState();
       const mergeResult = mergeStateFromBase(baseState, localState, remoteState);
       if (mergeResult?.merged) {
@@ -313,7 +318,7 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
           valuesEqual: sameJson
         });
       }
-      if (mergeResult.merged && !mergeResult.conflicts.length) {
+      if (mergeResult.merged && !mergeResult.conflicts.length && !syncMeta.conflictPaused) {
         replaceState(mergeResult.merged);
         syncMeta.dirty = true;
         syncMeta.localUpdatedAt = nowIso();
@@ -325,25 +330,29 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
         await saveRemoteState({ notify: notifyDirtySave });
         return;
       }
-      if (!mergeResult.merged) {
+      if (!mergeResult.merged || !mergeResult.conflicts.length) {
         runtime.appUnlocked = true;
         renderInitialLocalFallbackIfNeeded();
         updateSyncUi(localText("Different layout versions were found...", "Найдены разные версии укладки..."));
         const useServer = await askConfirmDialog({
+          distinguishDismissal: true,
           title: localText("There are conflicting changes", "Есть конфликты изменений"),
           text: localText(
-            `Some entries were changed both here and on another device:\n\n${formatMergeConflicts(mergeResult.conflicts)}\n\nLoad the server version? If you keep the local version, it will be sent to the server.`,
-            `Некоторые элементы менялись и здесь, и на другом устройстве:\n\n${formatMergeConflicts(mergeResult.conflicts)}\n\nЗагрузить серверную версию? Если оставить локальную, она будет отправлена на сервер.`
+            "The local and server versions differ. Loading the server version replaces local edits. Keeping the local version sends it to the server. Close to decide later.",
+            "Версии в браузере и на сервере различаются. Загрузка с сервера заменит местные правки. Если оставить локальную версию, она отправится на сервер. Закройте окно, чтобы решить позже."
           ),
           okText: localText("Load server version", "Загрузить серверную"),
           cancelText: localText("Keep local", "Оставить локальную")
         });
+        if (runtime.syncMeta !== syncMeta) return;
+        if (useServer !== true && useServer !== false) return deferConflict(syncMeta, dependencies, localText);
         if (useServer) {
           await applyRemoteStateAndOfferGuestHandoff(remoteState, serverTimeText, remoteIntegrityMeta, remoteRawPayload, { preferredLayout });
           return;
         }
+        delete syncMeta.conflictPaused;
         syncMeta.dirty = true;
-        saveSyncMeta();
+        rememberLoadedRemoteRecordMeta();
         await saveRemoteState({ notify: notifyDirtySave });
         return;
       }
@@ -351,22 +360,13 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
       renderInitialLocalFallbackIfNeeded();
       updateSyncUi(localText("There are conflicting changes...", "Есть конфликты изменений..."));
       const resolution = await askConflictResolution(mergeResult.conflicts);
+      if (runtime.syncMeta !== syncMeta) return;
       if (resolution === "server") {
         await applyRemoteStateAndOfferGuestHandoff(remoteState, serverTimeText, remoteIntegrityMeta, remoteRawPayload, { allowDestructive: true, preferredLayout });
         return;
       }
-      if (resolution === "cancel") {
-        syncMeta.dirty = true;
-        syncMeta.localUpdatedAt = syncMeta.localUpdatedAt || nowIso();
-        saveSyncMeta();
-        runtime.appUnlocked = true;
-        renderInitialLocalFallbackIfNeeded();
-        updateSyncUi(localText(
-          "Conflicts were not applied · local changes are saved on this device",
-          "Конфликты не применены · локальные изменения сохранены на устройстве"
-        ));
-        return;
-      }
+      if (resolution === "cancel") return deferConflict(syncMeta, dependencies, localText);
+      delete syncMeta.conflictPaused;
       applyConflictChoices(mergeResult.merged, mergeResult.conflicts, resolution);
       replaceState(mergeResult.merged);
       syncMeta.dirty = true;
@@ -391,6 +391,7 @@ export async function loadRemoteStateFlow({ runtime, dependencies }, { notifyDir
       await persistRecoveredLayoutQuantityMigration({ remoteState, runtime, dependencies });
     }
 
+    delete syncMeta.conflictPaused;
     syncMeta.dirty = false;
     syncMeta.serverUpdatedAt = serverTimeText || null;
     syncMeta.localUpdatedAt = syncMeta.localUpdatedAt || syncMeta.serverUpdatedAt;

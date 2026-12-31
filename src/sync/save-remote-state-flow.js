@@ -4,6 +4,7 @@ import {
 } from "./entity-sync-confirmation.js";
 import { isLegacyPersonalSyncWriteBlockedError } from "./legacy-personal-sync.js";
 import { isTaskLayout } from "../state/task-layout.js";
+import { deferConflict } from "./defer-conflict.js";
 
 export async function saveRemoteStateFlow({ runtime, dependencies }, {
   notify = false,
@@ -48,7 +49,7 @@ export async function saveRemoteStateFlow({ runtime, dependencies }, {
     uploadPendingPhotos
   } = dependencies;
   const localText = dependencies.localText || ((en, ru) => runtime.uiLanguage === "en" ? en : ru);
-  if (!runtime.currentUser) return;
+  if (!runtime.currentUser || runtime.syncMeta.conflictPaused) return;
   if (forceOverwrite) {
     runtime.syncMeta.localUpdatedAt = nowIso();
     saveSyncMeta();
@@ -279,9 +280,11 @@ export function legacyPayloadFallbackReasonText(diffKeys = []) {
 
 
 export async function handleRemoteSaveConflictFlow(error, { runtime, dependencies }, { notify = false, preferredLayout = null, preferServerWithoutPrompt = false } = {}) {
+  const syncMeta = runtime.syncMeta;
   const {
     applyConflictChoices,
     applyRemoteState,
+    askConfirmDialog,
     askConflictResolution,
     blockRemoteIntegrityFailureIfNeeded,
     canLocalStateOverrideRemote,
@@ -312,7 +315,8 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
   const remoteState = normalizeRemoteState(record?.payload || error.data?.payload || error.data?.serverPayload);
   const remoteIntegrityMeta = stateIntegrityMetaFromResponse(record, error.data);
   const updatedAt = remoteUpdatedAt(record) || error.data?.serverUpdatedAt || null;
-  rememberConflictRemoteMeta(record, remoteIntegrityMeta, updatedAt);
+  // Keep the last acknowledged revision intact until the choice is explicit.
+  const acceptRevision = () => rememberConflictRemoteMeta(record, remoteIntegrityMeta, updatedAt);
   runtime.appUnlocked = true;
   updateSyncUi(localText("The server version changed · choose a version...", "Сервер изменился · нужно выбрать версию..."));
   const remoteRawPayload = record?.payload || error.data?.payload || error.data?.serverPayload || null;
@@ -348,6 +352,7 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
   }
   if (mergeResult?.merged && mergeResult.conflicts.length) {
     if (isOwnLayoutEchoConflict(mergeResult.conflicts)) {
+      acceptRevision();
       updateSyncUi(localText(
         "The layout was changed on this device · sending without a conflict dialog...",
         "Раскладка изменена на этом устройстве · отправляю без окна конфликта..."
@@ -356,22 +361,15 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
       return;
     }
     const resolution = await askConflictResolution(mergeResult.conflicts);
+    if (runtime.syncMeta !== syncMeta) return;
     if (resolution === "server") {
       if (applyRemoteState(remoteState, updatedAt, remoteIntegrityMeta, remoteRawPayload, { allowDestructive: true, preferredLayout }) && notify) {
         showToast(localText("The server version was loaded.", "Загружена серверная версия."), "success");
       }
       return;
     }
-    if (resolution === "cancel") {
-      runtime.syncMeta.dirty = true;
-      runtime.syncMeta.localUpdatedAt = runtime.syncMeta.localUpdatedAt || nowIso();
-      saveSyncMeta();
-      updateSyncUi(localText(
-        "Conflicts were not applied · local changes are saved on this device",
-        "Конфликты не применены · локальные изменения сохранены на устройстве"
-      ));
-      return;
-    }
+    if (resolution === "cancel") return deferConflict(syncMeta, dependencies, localText);
+    acceptRevision();
     applyConflictChoices(mergeResult.merged, mergeResult.conflicts, resolution);
     replaceState(mergeResult.merged);
     runtime.syncMeta.dirty = true;
@@ -384,6 +382,7 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
     return;
   }
   if (mergeResult?.merged && !mergeResult.conflicts.length) {
+    acceptRevision();
     replaceState(mergeResult.merged);
     runtime.syncMeta.dirty = true;
     runtime.syncMeta.localUpdatedAt = nowIso();
@@ -394,6 +393,7 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
     return;
   }
   const useLocal = await askConfirmDialog({
+    distinguishDismissal: true,
     title: localText("The list was changed on another device", "Список меняли на другом устройстве"),
     text: localText(
       "The server version changed after the last load. Keep the local changes and save them over the server version?",
@@ -402,8 +402,11 @@ export async function handleRemoteSaveConflictFlow(error, { runtime, dependencie
     okText: localText("Keep local", "Оставить локальную"),
     cancelText: localText("Load server version", "Загрузить серверную")
   });
+  if (runtime.syncMeta !== syncMeta) return;
+  if (useLocal !== true && useLocal !== false) return deferConflict(syncMeta, dependencies, localText);
   if (useLocal) {
-    await saveRemoteState({ notify, forceOverwrite: true, _reentrant: true });
+    acceptRevision();
+    await saveRemoteState({ notify, forceOverwrite: true, retryForceConflict: false, _reentrant: true });
     return;
   }
   if (applyRemoteState(remoteState, updatedAt, remoteIntegrityMeta, remoteRawPayload, { allowDestructive: true, preferredLayout }) && notify) {
