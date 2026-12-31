@@ -1,5 +1,16 @@
 # Project routing
 
+## Bike Packing Production UI releases · Dmitry's decision 2026-12-31
+
+Dmitry authorizes merging the reviewed PR into the current Production release
+branch and publishing ordinary Bike Packing UI fixes he requests, without asking
+him again for each such release. Respect any narrower request, including local
+work only. Verify the deployed baseline, test and build the exact revision,
+review the PR, verify the merged tree, and use the guarded incremental release
+with rollback and public verification. Keep branch protection, platform approvals
+and the GitHub Actions exclusion in effect. This authorization excludes API,
+servers, user data, photographs, Experiment, shared services and other projects.
+
 ## Production working baseline
 
 The main workspace was aligned to Production on 2026-10-13. Continue from

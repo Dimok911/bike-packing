@@ -1,9 +1,9 @@
-const CACHE_NAME = "bike-packing-prototype-v1663";
+const CACHE_NAME = "bike-packing-prototype-v1664";
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=1663",
-  "./app.js?v=1663",
+  "./styles.css?v=1664",
+  "./app.js?v=1664",
   "./manifest.webmanifest"
 ];
 
