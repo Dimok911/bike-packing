@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { createConfirmedBaseline } from "../../src/sync/confirmed-baseline.js";
+import { createConfirmDialogController } from "../../src/ui/confirm-dialog.js";
+import { handleRemoteSaveConflictFlow } from "../../src/sync/save-remote-state-flow.js";
 import { resolve } from "node:path";
 import {
   STARTUP_CACHE_INTEGRITY_VERSION,
@@ -51,6 +55,132 @@ import { mergeStateFromBase } from "../../src/sync/state-merge.js";
 import { snapshotsEqual } from "../../src/utils/json.js";
 
 const appSource = readFileSync(new URL("../../app.js", import.meta.url), "utf8");
+
+test("CRITICAL project: storage quota cannot turn a confirmed snapshot into an endless save", () => {
+  const entries = new Map([["recovery", "x".repeat(120000)], ["base", "{}"]]);
+  let saves = 0;
+  const ctx = {
+    confirmedBaseline: createConfirmedBaseline(), scopedLocalStorageKey: key => key,
+    localStorage: { getItem: key => entries.get(key) ?? null, removeItem: key => entries.delete(key) },
+    safeSetLocalStorage(key, value) {
+      const next = new Map(entries).set(key, value);
+      if ([...next.values()].reduce((sum, s) => sum + 2 * s.length, 0) > 5 * 1024 * 1024) return false;
+      entries.set(key, value);
+      return true;
+    },
+    STORAGE_KEY: "local", BASE_STATE_KEY: "base", RECOVERY_STATE_KEY: "recovery",
+    currentUser: { id: "worker" }, modeState: {}, activeProject: () => "project",
+    applyingRemoteState: false, canUsePrivateState: () => true, isReadOnlyStateScope: () => false,
+    isAdminPublicEditScope: () => false, hasPendingLocalPhotos: () => false,
+    state: { x: "я".repeat(1266714) }, syncMeta: { dirty: false },
+    serializeState: () => ctx.state, cloneStateForSync: value => ({ ...value, projectedAgain: true }), sameJson: snapshotsEqual,
+    shouldRecoverUnsyncedLocalChanges, nowIso: () => "now", saveSyncMeta() {}, updateSyncUi() {},
+    scheduleRemoteSave() { saves++; }
+  };
+  for (const name of ["writeLargeScopedLocalValue", "removeScopedLocalValue", "persistStateSnapshot",
+    "loadBaseState", "saveBaseState", "hasLocalSyncChanges", "recoverUnsyncedLocalChanges"]) {
+    const start = appSource.indexOf("function " + name + "(");
+    assert.ok(start >= 0);
+    runInNewContext(appSource.slice(start, appSource.indexOf("\n}", start) + 2), ctx);
+  }
+  assert.ok(ctx.persistStateSnapshot());
+  ctx.saveBaseState();
+  assert.ok(!entries.has("base") && entries.has("local") && entries.has("recovery"));
+  for (let i = 0; i < 4; i++) assert.equal(ctx.recoverUnsyncedLocalChanges(), false);
+  ctx.state.edited = true;
+  assert.equal(ctx.recoverUnsyncedLocalChanges(), true);
+  ctx.saveBaseState();
+  ctx.syncMeta.dirty = false;
+  assert.equal(ctx.recoverUnsyncedLocalChanges(), false);
+  assert.equal(ctx.confirmedBaseline.read("other", () => null), null);
+  ctx.confirmedBaseline.clear();
+  assert.equal(ctx.recoverUnsyncedLocalChanges(), false);
+  assert.equal(saves, 1);
+  ctx.hasPendingLocalPhotos = () => true;
+  assert.equal(ctx.recoverUnsyncedLocalChanges(), true);
+});
+
+test("CRITICAL conflict: only explicit buttons choose a version, including after a prior choice", async () => {
+  const element = () => Object.assign(new EventTarget(), { classList: { remove() {}, toggle() {} } });
+  const refs = Object.fromEntries(["confirmDialog", "confirmOkBtn", "confirmCancelBtn", "confirmTitle",
+    "confirmText", "confirmCloseBtn"].map(key => [key, element()]));
+  refs.confirmDialog.close = function(value) {
+    if (value !== undefined) this.returnValue = value;
+    this.dispatchEvent(new Event("close"));
+  };
+  const { askConfirmDialog } = createConfirmDialogController({ refs, openModalDialog() {} });
+  for (const [action, expected] of [["confirmOkBtn", true], ["escape", null], ["confirmCancelBtn", false], ["confirmCloseBtn", null]]) {
+    const result = askConfirmDialog({ text: "Choose", okText: "Server", cancelText: "Local", distinguishDismissal: true });
+    if (action === "escape") refs.confirmDialog.close();
+    else if (action === "confirmCloseBtn") refs.confirmCloseBtn.dispatchEvent(new Event("click"));
+    else refs[action].onclick(new Event("click"));
+    assert.equal(await result, expected);
+  }
+});
+
+function projectConflict() {
+  const actions = [];
+  const runtime = {
+    currentUser: { id: "worker" }, state: { taskBoardId: "board", name: "local" },
+    syncMeta: { dirty: true, stateRevision: 7 }, remoteRefreshInFlight: true
+  };
+  const record = { payload: { name: "remote", taskBoardId: "board" } };
+  const noop = () => {};
+  const dependencies = {
+    blockRemoteIntegrityFailureIfNeeded: noop, clearStaleDirtyFlagIfNoLocalChanges: noop,
+    isSharedListLinkRoute: noop, isPublicLayoutContext: noop, setLayoutLoadProgress: noop,
+    statePrivateLayoutCount: () => 1, stateIntegrityMetaFromResponse: () => ({ stateRevision: 8 }),
+    remoteUpdatedAt: () => 8, timeValue: Number, hasLocalSavedState: () => true,
+    canLocalStateOverrideRemote: () => true, isSuspiciousEmptyPackingState: noop,
+    loadBaseState: () => null, mergeStateFromBase: () => ({ merged: null, conflicts: [] }),
+    normalizeRemoteState: value => value, cloneStateForSync: value => value, sameJson: snapshotsEqual,
+    serializeState: () => runtime.state, fetchRemoteStateRecord: async () => ({ record }),
+    renderInitialLocalFallbackIfNeeded: noop, updateSyncUi: noop, saveSyncMeta: noop,
+    rememberRemoteIntegrityMeta: () => actions.push("accept"), rememberConflictRemoteMeta: () => actions.push("accept"),
+    rememberCurrentSyncAccount: noop, shouldSeedNewAccountDemoLayout: noop,
+    askConfirmDialog: async options => { assert.equal(options.distinguishDismissal, true); actions.push("ask"); return null; },
+    saveRemoteState: () => actions.push("write"), applyRemoteState: () => actions.push("load"),
+    saveBaseState: noop, repairPrivateMojibakeLayoutNames: noop, setPersonalLayoutsLoadedStatus: noop
+  };
+  return { runtime, dependencies, record, actions };
+}
+
+test("CRITICAL conflict: dismiss on load pauses queued writes until an explicit decision", async () => {
+  for (const choice of [true, false]) {
+    const ctx = projectConflict();
+    await loadRemoteStateFlow(ctx);
+    assert.equal(ctx.runtime.syncMeta.conflictPaused, true);
+    await loadRemoteStateFlow(ctx);
+    await saveRemoteStateFlow(ctx);
+    assert.deepEqual(ctx.actions, ["ask"]);
+    assert.equal(ctx.runtime.syncMeta.stateRevision, 7);
+    assert.equal(ctx.runtime.state.name, "local");
+    ctx.dependencies.askConfirmDialog = async () => choice;
+    await loadRemoteStateFlow(ctx, { notifyDirtySave: true });
+    assert.deepEqual(ctx.actions, choice ? ["ask", "load"] : ["ask", "accept", "write"]);
+  }
+});
+
+test("CRITICAL conflict: 409 dismissal never acknowledges, writes or replaces either version", async () => {
+  for (const choice of [null, true, false]) {
+    const ctx = projectConflict();
+    if (choice !== null) ctx.dependencies.askConfirmDialog = async () => choice;
+    await handleRemoteSaveConflictFlow({ data: { record: ctx.record } }, ctx);
+    if (choice === null) {
+      await saveRemoteStateFlow(ctx);
+      assert.equal(ctx.runtime.syncMeta.conflictPaused, true);
+      assert.deepEqual(ctx.actions, ["ask"]);
+    } else assert.deepEqual(ctx.actions, choice ? ["accept", "write"] : ["load"]);
+  }
+});
+
+test("CRITICAL project: reordering JSON keys is not an edit after reload", async () => {
+  const ctx = projectConflict();
+  ctx.record.payload.name = "local";
+  await loadRemoteStateFlow(ctx);
+  assert.deepEqual(ctx.actions, ["accept"]);
+  assert.equal(ctx.runtime.syncMeta.dirty, false);
+});
 
 test("CRITICAL sync-save: manual sync checks remote freshness when local state is clean", async () => {
   const statuses = [];

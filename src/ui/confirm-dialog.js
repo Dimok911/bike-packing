@@ -39,6 +39,7 @@ export function createConfirmDialogController({ refs, openModalDialog }) {
     tone = "",
     hideClose = false,
     hideCancel = false,
+    distinguishDismissal = false,
     okDisabled = false,
     keepOpenOnOk = false,
     onOk = null,
@@ -92,7 +93,9 @@ export function createConfirmDialogController({ refs, openModalDialog }) {
       };
       const handleClose = () => {
         const value = refs.confirmDialog.returnValue;
-        const confirmed = value === "close" ? null : value === "alternate" ? "alternate" : value === "default";
+        const confirmed = distinguishDismissal
+          ? (value === "default" ? true : value === "cancel" ? false : null)
+          : (value === "close" ? null : value === "alternate" ? "alternate" : value === "default");
         cleanup();
         settle(confirmed);
       };

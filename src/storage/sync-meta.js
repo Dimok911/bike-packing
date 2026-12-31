@@ -22,6 +22,7 @@ function normalizeSyncMeta(meta, {
 }) {
   return {
     dirty: Boolean(meta.dirty),
+    ...(meta.dirty && meta.conflictPaused === true ? { conflictPaused: true } : {}),
     serverUpdatedAt: meta.serverUpdatedAt || null,
     localUpdatedAt: meta.localUpdatedAt || null,
     lastSyncedLocalUpdatedAt: meta.lastSyncedLocalUpdatedAt || null,
