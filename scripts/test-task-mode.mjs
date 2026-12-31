@@ -368,7 +368,11 @@ async function run(browser,work,mobile) {
     await card.waitFor();
     await page.locator("#searchInput").fill("");
     await page.locator('#packingView [data-item-id="empty"]').waitFor();
+    assert.equal(await card.locator(".task-stage").count(),0);
+    await page.locator('[data-task-toggle="showAllStages"]').click();
     await card.locator(".task-stage").selectOption("pending");
+    await page.locator('[data-task-toggle="showAllStages"]').click();
+    assert.equal(await card.locator(".task-stage").inputValue(),"pending");
     await Promise.race([firstWrite,page.waitForTimeout(5000)]);
     assert.ok(writes.length);
     await card.locator("[data-toggle-packed]").click();
