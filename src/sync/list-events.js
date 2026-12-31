@@ -3,7 +3,7 @@ import { API_BASE } from "../config/constants.js";
 // This channel carries no records. Each invalidation reuses the normal revision
 // check, including the existing conflict and offline protections.
 export function createListEvents({
-  current, busy, refresh, connect = url => new WebSocket(url),
+  current, busy, refresh, catalog = () => {}, connect = url => new WebSocket(url),
   later = setTimeout, cancel = clearTimeout, random = Math.random
 }) {
   let active = null;
@@ -16,6 +16,7 @@ export function createListEvents({
     const prev = active;
     active = null;
     if (!prev) return;
+    if (prev.open) catalog("closed");
     cancel(prev.timer);
     cancel(prev.deadline);
     cancel(prev.stable);
@@ -82,14 +83,18 @@ export function createListEvents({
       ws.onclose = () => disconnected(entry);
       ws.onopen = () => {
         if (active !== entry) return;
+        entry.open = true;
+        catalog("ready");
         cancel(entry.deadline);
         entry.stable = later(() => { if (entry === active) delay = 1000; }, 15000);
         schedule(entry); // Cover writes between initial load and subscription.
       };
       ws.onmessage = event => {
+        if (entry !== active || !same(entry,current())) return;
+        if (event.data === "projects") catalog("projects");
         if (event.data === "changed") schedule(entry);
       };
     } catch { disconnected(entry); }
   }
-  return { update, stop };
+  return { update, stop, connected: () => Boolean(active?.open && same(active,current())) };
 }
