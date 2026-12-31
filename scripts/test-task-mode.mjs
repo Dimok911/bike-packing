@@ -45,6 +45,8 @@ async function run(browser,work,mobile) {
   const invalid = {...meta,id:"bp-task-"+"a".repeat(28),ownerId:"another",title:"Other"};
   const noteText = "Описание ".repeat(910) + "Конец длинной заметки";
   let project, projectReads=0, projectPuts=0, revoked=false;
+  const extra = {...meta,id:"bp-task-"+"c".repeat(28),title:"New project"};
+  let catalog = [invalid,meta,record], projectSocket, catalogReads=0;
   if (projects) {
     const data = structuredClone(payload);
     const board = data.layouts[id];
@@ -83,6 +85,11 @@ async function run(browser,work,mobile) {
   let socket, loads = 0, subscriptions = 0, polls = 0;
   if (live) Object.assign(record,{stateRevision:1,updatedAt:new Date().toISOString()});
   await page.routeWebSocket(/.*/, ws => {
+    if (projects && ws.url().endsWith("/lists/"+projectId+"/events")) {
+      projectSocket = ws;
+      return;
+    }
+    if (projects && ws.url().endsWith("/lists/demo-list/events")) return;
     assert.ok(live);
     assert.equal(ws.url(),"wss://api.vniipo-help.ru/letters-vniipo/api/bike-packing/lists/demo-list/events");
     socket = ws;
@@ -121,7 +128,10 @@ async function run(browser,work,mobile) {
         else { status=401;json={ok:false}; }
       }
       else if (path.endsWith("/bike-packing/authorization")) json = {ok:true,authorization:{version:1,role:"user",capabilities:[]}};
-      else if (path.endsWith("/bike-packing/lists")) json = {ok:true,lists:projects?[invalid,meta,record]:[record],liveEvents:live};
+      else if (path.endsWith("/bike-packing/lists")) {
+        catalogReads++;
+        json = {ok:true,lists:projects?catalog:[record],liveEvents:live || projects};
+      }
       else if (projects && revoked && path.endsWith("/"+projectId)) {
         assert.equal(req.method(),"GET");
         status=403;
@@ -139,7 +149,7 @@ async function run(browser,work,mobile) {
         json={ok:true,list:project};
       }
       else if (projects && path.endsWith("/"+projectId+"/freshness"))
-        json={ok:true,stateRevision:project.stateRevision,listId:projectId,updatedAt:project.updatedAt};
+        json={ok:true,liveEvents:true,stateRevision:project.stateRevision,listId:projectId,updatedAt:project.updatedAt};
       else if (live && path.endsWith("/freshness")) {
         polls++;
         json={ok:true,liveEvents:true,listId:record.id,stateRevision:record.stateRevision,updatedAt:record.updatedAt};
@@ -176,6 +186,21 @@ async function run(browser,work,mobile) {
   const card = page.locator('#packingView [data-item-id="card"]');
   try {
     if (mobile) await page.addInitScript(()=>localStorage.setItem("bike-packing-language-v1","ru"));
+    if (projects && work) await page.addInitScript(()=>{
+      // No real worker in this offline harness. Trigger a new release mid-edit.
+      const worker = new EventTarget();
+      const registration = new EventTarget();
+      registration.update = async()=>{};
+      worker.controller = {};
+      worker.register = async()=>registration;
+      Object.defineProperty(navigator,"serviceWorker",{value:worker});
+      const original = window.setInterval.bind(window);
+      window.catalogTicks = [];
+      window.setInterval=(fn,ms,...args)=>{
+        if(ms===30000) window.catalogTicks.push(fn);
+        return original(fn,ms,...args);
+      };
+    });
     await page.goto(base);
     await card.waitFor();
     if (projects) {
@@ -197,6 +222,31 @@ async function run(browser,work,mobile) {
       const note=card.locator(".task-note");
       await note.waitFor({timeout:15000});
       assert.equal(await picker.inputValue(),projectId);
+      const initialLoads=loads;
+      const added=picker.locator('option[value="'+extra.id+'"]');
+      const wake=async event=>{
+        await page.waitForTimeout(1600);
+        await page.evaluate(name=>window.dispatchEvent(new Event(name)),event);
+      };
+      catalog.push(extra);
+      await wake("focus");
+      await added.waitFor({state:"attached"});
+      assert.equal(await added.textContent(),extra.title);
+      assert.equal(await picker.inputValue(),projectId);
+      assert.equal(await picker.locator("option").count(),3);
+      assert.equal(loads,initialLoads);
+      extra.title="Scheduled update";
+      await page.waitForTimeout(1600);
+      await page.evaluate(()=>{for (const tick of window.catalogTicks) tick();});
+      await added.filter({hasText:"Scheduled update"}).waitFor({state:"attached"});
+      assert.ok(projectSocket);
+      project.payload.containers.done.name="Updated via MCP";
+      project.stateRevision++;
+      project.updatedAt=new Date().toISOString();
+      projectSocket.send("changed");
+      await page.locator("#packingView").getByText("Updated via MCP",{exact:true}).first().waitFor({state:"attached"});
+      assert.equal(loads,initialLoads);
+      assert.equal(projectPuts,0);
       assert.ok((await note.textContent()).length < 400);
       assert.equal(await page.locator('#packingView [data-item-id="fixture-283"]').count(),0);
       assert.equal(await page.locator('#packingView [data-item-id="fixture-197"]').count(),0);
@@ -240,14 +290,37 @@ async function run(browser,work,mobile) {
       const draft=page.locator("#itemDialog[open] #itemNote");
       assert.equal(await draft.inputValue(),noteText);
       await draft.fill(noteText+" — исправлено");
+      await page.evaluate(()=>navigator.serviceWorker.dispatchEvent(new Event("controllerchange")));
+      await page.locator("#applyAppUpdate").waitFor({state:"attached"});
+      await page.locator("#applyAppUpdate").evaluate(button=>button.click());
+      assert.equal(await draft.inputValue(),noteText+" — исправлено");
+      const previousReads=projectReads;
+      extra.title="Renamed project";
+      await wake("online");
+      await added.filter({hasText:"Renamed project"}).waitFor({state:"attached"});
+      assert.equal(await draft.inputValue(),noteText+" — исправлено");
+      assert.equal(projectReads,previousReads);
+      assert.equal(await picker.inputValue(),projectId);
+      assert.equal(loads,initialLoads);
       await page.locator("#saveItemBtn").click();
       for(let i=0; i<100 && !projectPuts; i++) await page.waitForTimeout(100);
       assert.equal(projectPuts,1);
       const rows=JSON.parse(gunzipSync(Buffer.from(project.payload.taskTextGzip,"base64")));
       assert.equal(rows.length,284);
       assert.equal(rows.flatMap(r=>r[2]).length,268);
+      assert.deepEqual(rows.find(r=>r[0]==="card")[2],[{text:"Comment 0"}]);
       assert.equal(rows.find(r=>r[0]==="card")[1],noteText+" — исправлено");
       assert.equal(project.payload.items.card.origin.number,1);
+      assert.equal(project.payload.containers.done.name,"Updated via MCP");
+      catalog = [invalid,meta,record];
+      await page.waitForTimeout(1600);
+      const beforeFocus=catalogReads;
+      await picker.dispatchEvent("pointerdown");
+      await picker.dispatchEvent("focus");
+      await added.waitFor({state:"detached"});
+      assert.equal(catalogReads,beforeFocus+1);
+      assert.equal(loads,initialLoads);
+      assert.equal(await picker.inputValue(),projectId);
       assert.equal(project.payload.items["fixture-197"].origin.archived,true);
       assert.equal(project.payload.containers.closed3.origin.archived,true);
       assert.deepEqual(project.payload.layouts[projectId].arrangement.containers.closed3.itemIds,["fixture-281","fixture-282","fixture-283"]);

@@ -2040,6 +2040,7 @@ function activeProject() {
 const taskController = installTaskMode({
   projects: projectPicker({
     current: () => currentUser, active: activeProject, english: isEnglishUi, apiFetch,
+    offline: () => isForcedOffline() || isOfflineRememberedSession(),
     canLeave: () => !syncMeta.dirty && !syncInFlight && !photoUploadInFlight &&
       !remoteStateLoadPromise && !boardEditInProgress() && !hasPendingLocalPhotos(state),
     message: text => showToast(text,"warning")
@@ -3185,13 +3186,40 @@ function applyStaticTranslations() {
   interfaceColorThemeController.refresh();
 }
 
+function offerAppUpdate() {
+  const busy = () => syncMeta.dirty || syncMeta.conflictPaused || syncInFlight ||
+    photoUploadInFlight || remoteStateLoadPromise || boardEditInProgress() ||
+    publishedLayoutSaveTimer || hasPendingLocalPhotos(state);
+  if (!taskView.enabled && !activeProject() && !busy()) {
+    window.location.reload();
+    return;
+  }
+  const apply = document.createElement("button");
+  apply.type = "button";
+  apply.id = "applyAppUpdate";
+  apply.className = "ghost";
+  apply.textContent = localText("Update app", "Обновить приложение");
+  apply.onclick = () => {
+    if (busy()) {
+      showToast(localText("Finish editing and wait for changes to sync.", "Завершите редактирование и дождитесь синхронизации."),"warning");
+      return;
+    }
+    window.location.reload();
+  };
+  refs.appVersion.after(apply);
+}
+
 async function init() {
   syncMainViewScrollHost(getCurrentView(), {
     documentRef: document,
     navigatorRef: navigator,
     windowRef: window
   });
-  registerAppServiceWorker({ isLocalDevOrigin });
+  registerAppServiceWorker({
+    isLocalDevOrigin,
+    watchUpdates: () => taskView.enabled && !isForcedOffline(),
+    onUpdateReady: offerAppUpdate
+  });
   if (refs.appVersion) refs.appVersion.textContent = APP_VERSION;
   if (refs.languageSelect) refs.languageSelect.value = uiLanguage;
   setupPackingVisualStyleQuickControl();
