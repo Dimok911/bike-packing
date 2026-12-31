@@ -27,13 +27,13 @@ const labels = {
 };
 
 export const taskView = {
-  enabled: false, onlyOpen: false, photos: true, notes: true,
+  enabled: false, onlyOpen: false, photos: true, notes: true, showAllStages: false,
   expanded: new Set(),
   label(key, language) { return this.enabled ? labels[key]?.[language === "en" ? 1 : 0] : undefined; }
 };
 
 const stages = [
-  ["unpublished","Не опубликовано","Unpublished"],
+  ["unpublished","Без отметки","Unmarked"],
   ["pending","Ожидает публикации","Pending publication"],
   ["published","Опубликовано","Published"]
 ];
@@ -48,10 +48,17 @@ export function taskDetails(item, english, locked) {
   const note = taskView.notes && typeof item.note === "string" && item.note.trim()
     ? `<button type="button" class="task-note" aria-expanded="${taskView.expanded.has(item.id)}">${escapeHtml(notePreview(item))}</button>` : "";
   const number = Number.isSafeInteger(ref) ? `<span class="task-number">#${ref}</span>` : "";
-  const options = stages.map(([key,ru,en]) => `<option value="${key}"${key === item.publication ? " selected" : ""}>${english ? en : ru}</option>`).join("");
+  const marked = item.publication === "published" || item.publication === "pending";
+  let stage = "";
+  if (marked || (taskView.showAllStages && !locked)) {
+    const selected = marked ? item.publication : "unpublished";
+    const options = stages.map(([key,ru,en]) => `<option value="${key}"${key === selected ? " selected" : ""}>${english ? en : ru}</option>`).join("");
+    stage = `<select class="task-stage" aria-label="${english?"Publication":"Публикация"} · ${escapeHtml(item.name)}"${locked?" disabled":""}>${options}</select>`;
+  }
+  const info = number || stage ? `<div class="task-info">${number}${stage}</div>` : "";
   const comments = Array.isArray(item.comments) ? item.comments.filter(c=>typeof c?.text === "string") : [];
   const discussion = !comments.length ? "" : `<details class="task-comments"><summary>${english?"Comments":"Комментарии"} · ${comments.length}</summary>${comments.map(c=>`<p>${escapeHtml(c.text)}</p>`).join("")}</details>`;
-  return `<div class="task-details">${note}<div class="task-info">${number}<select class="task-stage" aria-label="${english?"Publication":"Публикация"} · ${escapeHtml(item.name)}"${locked?" disabled":""}>${options}</select></div>${discussion}</div>`;
+  return note || info || discussion ? `<div class="task-details">${note}${info}${discussion}</div>` : "";
 }
 
 function button(label, action) {
@@ -79,6 +86,7 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
   }
   function show(next) {
     taskView.onlyOpen = false;
+    taskView.showAllStages = false;
     taskView.expanded.clear();
     if (next) {
       taskView.notes = pref("notes") !== "0";
@@ -198,19 +206,20 @@ export function installTaskMode({ current, apiFetch, refresh, english, editStage
   }
   function toggle(field) {
     taskView[field] = !taskView[field];
-    if (field !== "onlyOpen") pref(field,taskView[field]);
+    if (field === "photos" || field === "notes") pref(field,taskView[field]);
     refresh(false);
   }
-  const filters = ["onlyOpen","photos","notes"].map(field=>{
+  const filters = ["onlyOpen","photos","notes","showAllStages"].map(field=>{
     const control = button("",()=>toggle(field));
     control.dataset.taskToggle = field;
     tools.append(control);
     return control;
   });
   function updateTools() {
-    const names = [tr("Только невыполненные","Only open"),tr("Картинки","Images"),tr("Заметки","Notes")];
+    const names = [tr("Только невыполненные","Only open"),tr("Картинки","Images"),tr("Заметки","Notes"),tr("Все статусы","All statuses")];
     filters.forEach((b,i)=>{
       b.textContent = names[i];
+      if (b.dataset.taskToggle === "showAllStages") b.title = tr("Показать выбор статуса публикации на всех карточках", "Show publication controls on every card");
       b.setAttribute("aria-pressed",String(taskView[b.dataset.taskToggle]));
     });
   }

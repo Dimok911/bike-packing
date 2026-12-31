@@ -2,7 +2,27 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTaskAccess, matchesTaskAccount } from "../../src/auth/task-access.js";
 import { TASK_LAYOUT_ID, isTaskLayout, taskSearchRecord } from "../../src/state/task-layout.js";
-import { taskDetails } from "../../src/ui/task-mode.js";
+import { taskDetails, taskView } from "../../src/ui/task-mode.js";
+
+test("task publication is opt-in for unset cards and independent of completion", () => {
+  const item = { id: "card", name: "Example", publication: "unpublished", done: true };
+  assert.equal(taskDetails(item, false, false), "");
+  assert.equal(taskDetails({id:"new",name:"New"}, true, false), "");
+  const numbered = taskDetails({...item, origin: {number: 30}, note: "Keep me"}, false, false);
+  assert.match(numbered, /#30/);
+  assert.match(numbered, /Keep me/);
+  assert.doesNotMatch(numbered, /task-stage|Не опубликовано/);
+  assert.match(taskDetails({...item, publication:"pending"}, false, false), /value="pending" selected>Ожидает публикации/);
+  assert.match(taskDetails({...item, publication:"published",done:false}, true, true), /disabled>.*value="published" selected>Published/);
+  try {
+    taskView.showAllStages = true;
+    assert.match(taskDetails(item, false, false), /value="unpublished" selected>Без отметки/);
+    assert.equal(taskDetails(item, true, true), "");
+    assert.equal(item.publication, "unpublished");
+  } finally {
+    taskView.showAllStages = false;
+  }
+});
 import { moveItemInLayoutArrangement, createGroupFromItemsInState } from "../../src/state/layout-ops.js";
 
 const owner = {id:"worker",email:"worker@example.invalid"};
