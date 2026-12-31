@@ -57,6 +57,7 @@ import {
 } from "./src/config/constants.js";
 import { I18N } from "./src/data/i18n.js";
 import { installTaskMode, taskView } from "./src/ui/task-mode.js";
+import { taskArchive } from "./src/ui/task-archive.js";
 import { isTaskLayout } from "./src/state/task-layout.js";
 import { createListEvents } from "./src/sync/list-events.js";
 import { projectPicker, selectedProject, leaveMissingProject } from "./src/ui/task-projects.js";
@@ -2053,9 +2054,10 @@ const taskController = installTaskMode({
     renderPreservingPackingScroll();
   },
   readItem: id => state.items[id],
+  readArchive: () => taskArchive(state, activeProject()),
   editStage(id, publication) {
     const layout = state.layouts?.[state.activeLayoutId];
-    if (!taskView.enabled || !layout?.arrangement?.items?.[id] || !state.items[id] || isLayoutLocked(layout)) return;
+    if (!taskView.enabled || !layout?.arrangement?.items?.[id] || !state.items[id] || state.items[id].origin?.archived || isLayoutLocked(layout)) return;
     state.items[id].publication = publication;
     touchItem(id);
     saveState();
